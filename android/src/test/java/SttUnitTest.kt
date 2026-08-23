@@ -1,4 +1,4 @@
-package io.affex.stt
+package com.stt
 
 import org.junit.Test
 import org.junit.Assert.*

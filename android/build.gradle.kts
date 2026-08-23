@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.affex.stt"
+    namespace = "com.stt"
     compileSdk = 36
 
     defaultConfig {

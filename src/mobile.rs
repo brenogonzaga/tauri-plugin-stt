@@ -15,7 +15,7 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
     api: PluginApi<R, C>,
 ) -> crate::Result<Stt<R>> {
     #[cfg(target_os = "android")]
-    let handle = api.register_android_plugin("io.affex.stt", "SttPlugin")?;
+    let handle = api.register_android_plugin("com.stt", "SttPlugin")?;
     #[cfg(target_os = "ios")]
     let handle = api.register_ios_plugin(init_plugin_stt)?;
     Ok(Stt(handle))

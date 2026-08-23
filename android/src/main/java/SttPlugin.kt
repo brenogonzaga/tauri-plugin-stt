@@ -1,4 +1,4 @@
-package io.affex.stt
+package com.stt
 
 import android.Manifest
 import android.app.Activity

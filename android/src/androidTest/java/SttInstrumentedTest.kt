@@ -1,4 +1,4 @@
-package io.affex.stt
+package com.stt
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -27,7 +27,7 @@ class SttInstrumentedTest {
     @Test
     fun packageName_isCorrect() {
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("io.affex.stt.test", appContext.packageName)
+        assertEquals("com.stt.test", appContext.packageName)
     }
     
     /**
