@@ -1,8 +1,7 @@
 import AVFoundation
 import Speech
+import SttCore
 import Tauri
-import UIKit
-import WebKit
 
 /// Configuration for speech recognition
 struct ListenConfig: Decodable {
@@ -10,17 +9,26 @@ struct ListenConfig: Decodable {
     let interimResults: Bool?
     let continuous: Bool?
     let maxDuration: Int?
+    let maxAlternatives: Int?
     let onDevice: Bool?
-    
+
     static var `default`: ListenConfig {
-        return ListenConfig(language: nil, interimResults: true, continuous: false, maxDuration: nil, onDevice: nil)
+        ListenConfig()
     }
-    
-    init(language: String? = nil, interimResults: Bool? = true, continuous: Bool? = false, maxDuration: Int? = nil, onDevice: Bool? = nil) {
+
+    init(
+        language: String? = nil,
+        interimResults: Bool? = true,
+        continuous: Bool? = false,
+        maxDuration: Int? = nil,
+        maxAlternatives: Int? = nil,
+        onDevice: Bool? = nil
+    ) {
         self.language = language
         self.interimResults = interimResults
         self.continuous = continuous
         self.maxDuration = maxDuration
+        self.maxAlternatives = maxAlternatives
         self.onDevice = onDevice
     }
 }
@@ -35,72 +43,58 @@ class SttPlugin: Plugin, SFSpeechRecognitionTaskDelegate {
     private var isListening = false
     private var currentLanguage: String?
     private var currentConfig: ListenConfig?
+
+    /// Set by `stopListening` and cleared only when the next session
+    /// starts. Clearing it during teardown would defeat its purpose: the
+    /// delegate callbacks it exists to silence arrive *after* teardown.
     private var isManualStop = false
     private var wasListeningBeforeInterruption = false
     private var maxDurationTimer: DispatchWorkItem?
-    
+
     override init() {
         super.init()
-        NSLog("[SttPlugin] ============================================")
-        NSLog("[SttPlugin] PLUGIN INIT")
-        NSLog("[SttPlugin]   iOS Version: \(UIDevice.current.systemVersion)")
-        NSLog("[SttPlugin]   Device: \(UIDevice.current.model)")
         audioEngine = AVAudioEngine()
-        NSLog("[SttPlugin]   AudioEngine created")
         setupInterruptionHandling()
-        NSLog("[SttPlugin] ============================================")
     }
-    
+
     deinit {
-        NSLog("[SttPlugin] deinit CALLED")
         NotificationCenter.default.removeObserver(self)
         maxDurationTimer?.cancel()
     }
-    
+
     // MARK: - Audio Session Interruption Handling
-    
-    /// Setup observers for audio session interruptions (phone calls, Siri, etc.)
+
     private func setupInterruptionHandling() {
-        NSLog("[SttPlugin] setupInterruptionHandling() CALLED")
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionInterruption),
             name: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance()
         )
-        
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioRouteChange),
             name: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance()
         )
-        NSLog("[SttPlugin]   Observers registered")
     }
-    
-    /// Handles audio route changes (headphones plugged/unplugged, Bluetooth, etc.)
+
+    /// Handles audio route changes (headphones unplugged, Bluetooth, etc.)
     @objc private func handleAudioRouteChange(notification: Notification) {
         guard let userInfo = notification.userInfo,
               let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
             return
         }
-        
-        switch reason {
-        case .oldDeviceUnavailable:
-            // Microphone device disconnected - stop recognition
-            if isListening {
-                NSLog("[SttPlugin] Recognition stopped due to audio route change (device unavailable)")
-                stopRecognition()
-                self.trigger("stateChange", data: ["state": "idle"] as JSObject)
-            }
-        case .newDeviceAvailable:
-            NSLog("[SttPlugin] New audio device available")
-        default:
-            break
+
+        if reason == .oldDeviceUnavailable, isListening {
+            NSLog("[SttPlugin] Input device disconnected, aborting recognition")
+            abortRecognition()
+            self.trigger("stateChange", data: ["state": "idle"] as JSObject)
         }
     }
-    
+
     /// Handle audio interruptions such as phone calls
     @objc private func handleAudioSessionInterruption(notification: Notification) {
         guard let userInfo = notification.userInfo,
@@ -108,15 +102,12 @@ class SttPlugin: Plugin, SFSpeechRecognitionTaskDelegate {
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
             return
         }
-        
+
         switch type {
         case .began:
-            // Interruption began - stop recognition
             if isListening {
                 wasListeningBeforeInterruption = true
-                NSLog("[SttPlugin] Recognition interrupted, stopping...")
-                stopRecognition()
-                
+                abortRecognition()
                 self.trigger("error", data: [
                     "code": "CANCELLED",
                     "message": "Recognition interrupted by system",
@@ -124,497 +115,382 @@ class SttPlugin: Plugin, SFSpeechRecognitionTaskDelegate {
                 ] as JSObject)
                 self.trigger("stateChange", data: ["state": "idle"] as JSObject)
             }
-            
+
         case .ended:
-            // Interruption ended - could resume but user should restart manually
-            guard let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else { return }
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            
-            if options.contains(.shouldResume) && wasListeningBeforeInterruption {
-                NSLog("[SttPlugin] Interruption ended, user can restart recognition")
-                // We don't auto-resume as recognition requires user interaction
-            }
+            // Recognition needs a deliberate user action to resume, so we
+            // only clear the flag here.
             wasListeningBeforeInterruption = false
-            
+
         @unknown default:
             break
         }
     }
-    
+
     // MARK: - SFSpeechRecognitionTaskDelegate
-    
-    func speechRecognitionTask(_ task: SFSpeechRecognitionTask, didHypothesizeTranscription transcription: SFTranscription) {
-        let transcript = transcription.formattedString
-        NSLog("[SttPlugin] didHypothesizeTranscription: \(transcript)")
-        
-        var confidence: Float?
-        if let segment = transcription.segments.last {
-            confidence = segment.confidence
-        }
-        
-        var eventData: JSObject = [
-            "transcript": transcript,
-            "isFinal": false
-        ]
-        if let conf = confidence {
-            eventData["confidence"] = conf
-        }
-        self.trigger("result", data: eventData)
+
+    func speechRecognitionTask(
+        _ task: SFSpeechRecognitionTask,
+        didHypothesizeTranscription transcription: SFTranscription
+    ) {
+        emitResult(
+            transcript: transcription.formattedString,
+            confidence: transcription.segments.last?.confidence,
+            isFinal: false
+        )
     }
-    
-    func speechRecognitionTask(_ task: SFSpeechRecognitionTask, didFinishRecognition recognitionResult: SFSpeechRecognitionResult) {
-        let transcript = recognitionResult.bestTranscription.formattedString
-        NSLog("[SttPlugin] didFinishRecognition: \(transcript)")
-        
-        var confidence: Float?
-        if let segment = recognitionResult.bestTranscription.segments.last {
-            confidence = segment.confidence
-        }
-        
-        var eventData: JSObject = [
-            "transcript": transcript,
-            "isFinal": true
-        ]
-        if let conf = confidence {
-            eventData["confidence"] = conf
-        }
-        self.trigger("result", data: eventData)
-        self.trigger("stateChange", data: ["state": "idle"] as JSObject)
+
+    func speechRecognitionTask(
+        _ task: SFSpeechRecognitionTask,
+        didFinishRecognition recognitionResult: SFSpeechRecognitionResult
+    ) {
+        emitResult(
+            transcript: recognitionResult.bestTranscription.formattedString,
+            confidence: recognitionResult.bestTranscription.segments.last?.confidence,
+            isFinal: recognitionResult.isFinal
+        )
     }
-    
+
     func speechRecognitionTaskWasCancelled(_ task: SFSpeechRecognitionTask) {
-        NSLog("[SttPlugin] speechRecognitionTaskWasCancelled")
-        stopRecognition()
-        self.trigger("stateChange", data: ["state": "idle"] as JSObject)
+        NSLog("[SttPlugin] Recognition task cancelled")
     }
-    
-    func speechRecognitionTask(_ task: SFSpeechRecognitionTask, didFinishSuccessfully successfully: Bool) {
-        NSLog("[SttPlugin] didFinishSuccessfully: \(successfully), isManualStop: \(isManualStop)")
-        
-        // Don't report error if user manually stopped recognition
-        if !successfully && !isManualStop {
+
+    func speechRecognitionTask(
+        _ task: SFSpeechRecognitionTask,
+        didFinishSuccessfully successfully: Bool
+    ) {
+        // Read the session flags before teardown clears them.
+        let manualStop = isManualStop
+        let config = currentConfig
+
+        if !successfully && !manualStop {
             self.trigger("error", data: [
                 "code": "UNKNOWN",
                 "message": "Recognition finished unsuccessfully",
                 "details": "Speech recognition task failed"
             ] as JSObject)
         }
-        
-        stopRecognition()
-        
-        if let config = currentConfig, config.continuous ?? false, successfully {
-            NSLog("[SttPlugin] Restarting in continuous mode...")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                do {
-                    try self?.startRecognition(config: config)
-                } catch {
-                    NSLog("[SttPlugin] Failed to restart continuous recognition: \(error.localizedDescription)")
-                    self?.trigger("error", data: [
-                        "code": "UNKNOWN",
-                        "message": "Failed to restart recognition",
-                        "details": error.localizedDescription
-                    ] as JSObject)
-                }
+
+        releaseSession()
+        self.trigger("stateChange", data: ["state": "idle"] as JSObject)
+
+        guard let config, config.continuous ?? false, successfully, !manualStop else {
+            return
+        }
+        NSLog("[SttPlugin] Restarting in continuous mode")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            do {
+                try self.startRecognition(config: config)
+            } catch {
+                self.trigger("error", data: [
+                    "code": "UNKNOWN",
+                    "message": "Failed to restart recognition",
+                    "details": error.localizedDescription
+                ] as JSObject)
             }
         }
     }
-    
+
     // MARK: - Commands
-    
+
     @objc public func startListening(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] startListening called")
-        
         let args: ListenConfig
         do {
             args = try invoke.parseArgs(ListenConfig.self)
-            NSLog("[SttPlugin] Args parsed: language=\(args.language ?? "nil"), interimResults=\(args.interimResults ?? true)")
         } catch {
             NSLog("[SttPlugin] Failed to parse args, using defaults: \(error)")
             args = ListenConfig.default
         }
-        
+
         if isListening {
-            NSLog("[SttPlugin] Already listening, rejecting")
             invoke.reject("Already listening")
             return
         }
-        
+
         let speechStatus = SFSpeechRecognizer.authorizationStatus()
         let micStatus = AVAudioSession.sharedInstance().recordPermission
-        NSLog("[SttPlugin] Permissions - Speech: \(speechStatus.rawValue), Mic: \(micStatus.rawValue)")
-        
-        if speechStatus == .authorized && micStatus == .granted {
-            NSLog("[SttPlugin] Permissions granted, starting...")
-            startListeningWithConfig(args, invoke: invoke)
-            return
-        }
-        
+
         if speechStatus == .denied || speechStatus == .restricted {
-            NSLog("[SttPlugin] Speech permission denied or restricted")
             invoke.reject("Speech recognition permission denied. Please enable it in Settings.")
             return
         }
-        
         if micStatus == .denied {
-            NSLog("[SttPlugin] Microphone permission denied")
             invoke.reject("Microphone permission denied. Please enable it in Settings.")
             return
         }
-        
-        NSLog("[SttPlugin] Requesting permissions...")
-        let group = DispatchGroup()
-        var permissionError: String? = nil
-        
-        if speechStatus == .notDetermined {
-            NSLog("[SttPlugin] Requesting speech authorization...")
-            group.enter()
-            SFSpeechRecognizer.requestAuthorization { status in
-                NSLog("[SttPlugin] Speech authorization result: \(status.rawValue)")
-                if status != .authorized {
-                    permissionError = "Speech recognition permission not granted"
-                }
-                group.leave()
-            }
+        if speechStatus == .authorized && micStatus == .granted {
+            startListeningWithConfig(args, invoke: invoke)
+            return
         }
-        
-        if micStatus == .undetermined {
-            NSLog("[SttPlugin] Requesting microphone permission...")
-            group.enter()
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                NSLog("[SttPlugin] Microphone permission result: \(granted)")
-                if !granted {
-                    permissionError = "Microphone permission not granted"
-                }
-                group.leave()
-            }
-        }
-        
-        group.notify(queue: .main) { [weak self] in
-            NSLog("[SttPlugin] Permission requests completed, error: \(permissionError ?? "none")")
-            if let error = permissionError {
-                invoke.reject(error)
+
+        // Prompts must not overlap: iOS shows one privacy alert at a time,
+        // and the second request is silently answered `denied` when it
+        // arrives while the first alert is still up.
+        requestPermissionsInOrder { [weak self] mic, speech in
+            guard let self else { return }
+            guard mic == "granted" else {
+                invoke.reject("Microphone permission not granted")
                 return
             }
-            self?.startListeningWithConfig(args, invoke: invoke)
+            guard speech == "granted" else {
+                invoke.reject("Speech recognition permission not granted")
+                return
+            }
+            self.startListeningWithConfig(args, invoke: invoke)
         }
     }
-    
+
     private func startListeningWithConfig(_ args: ListenConfig, invoke: Invoke) {
-        NSLog("[SttPlugin] startListeningWithConfig called")
-        
-        let locale: Locale
-        if let language = args.language {
-            locale = Locale(identifier: language)
-            NSLog("[SttPlugin] Using specified locale: \(language)")
-        } else {
-            locale = Locale.current
-            NSLog("[SttPlugin] Using current locale: \(locale.identifier)")
-        }
-        
+        let locale = args.language.map { Locale(identifier: $0) } ?? Locale.current
         speechRecognizer = SFSpeechRecognizer(locale: locale)
         currentLanguage = locale.identifier
-        
-        guard let speechRecognizer = speechRecognizer else {
-            NSLog("[SttPlugin] SFSpeechRecognizer is nil for locale: \(locale.identifier)")
+
+        guard let speechRecognizer else {
             invoke.reject("Speech recognition not available for language: \(locale.identifier)")
             return
         }
-        
         guard speechRecognizer.isAvailable else {
-            NSLog("[SttPlugin] SFSpeechRecognizer not available for locale: \(locale.identifier)")
             invoke.reject("Speech recognition not available for language: \(locale.identifier)")
             return
         }
-        
-        NSLog("[SttPlugin] SFSpeechRecognizer available, starting recognition...")
-        
+
         do {
             try startRecognition(config: args)
-            NSLog("[SttPlugin] Recognition started successfully")
             invoke.resolve()
         } catch {
-            NSLog("[SttPlugin] Failed to start recognition: \(error)")
             invoke.reject("Failed to start recognition: \(error.localizedDescription)")
         }
     }
-    
+
     @objc public func stopListening(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] stopListening called - user requested stop")
+        guard isListening else {
+            invoke.resolve()
+            return
+        }
         isManualStop = true
-        stopRecognition()
+        // Ends the audio feed but leaves the task running, so the final
+        // transcription still reaches `didFinishRecognition`. Cancelling
+        // here instead discards it — `stopListening()` would then never
+        // produce a result, which is the documented push-to-talk flow.
+        finishCapture()
+        self.trigger("stateChange", data: ["state": "processing"] as JSObject)
         invoke.resolve()
     }
-    
+
     @objc public func isAvailable(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] ============================================")
-        NSLog("[SttPlugin] isAvailable() CALLED")
-        
         let recognizer = SFSpeechRecognizer()
         let available = recognizer?.isAvailable ?? false
-        NSLog("[SttPlugin]   SFSpeechRecognizer available: \(available)")
-        
-        if #available(iOS 13, *) {
-            let supportsOnDevice = recognizer?.supportsOnDeviceRecognition ?? false
-            NSLog("[SttPlugin]   Supports on-device recognition: \(supportsOnDevice)")
-        }
-        
+
         var result: JSObject = ["available": available]
         if !available {
             result["reason"] = "Speech recognition not available on this device"
-            NSLog("[SttPlugin]   Reason: Not available")
         }
-        
         invoke.resolve(result)
     }
-    
+
     @objc public func getSupportedLanguages(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] getSupportedLanguages() CALLED")
-        
-        let supportedLocales = SFSpeechRecognizer.supportedLocales()
-        NSLog("[SttPlugin]   Total supported locales: \(supportedLocales.count)")
-        
-        let languages = supportedLocales.map { locale -> [String: String] in
-            return [
+        let languages = SFSpeechRecognizer.supportedLocales().map { locale -> [String: String] in
+            [
                 "code": locale.identifier,
-                "name": locale.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
+                "name": Locale.current.localizedString(forIdentifier: locale.identifier)
+                    ?? locale.identifier
             ]
         }
-        
         invoke.resolve(["languages": languages])
     }
-    
+
     @objc public func checkPermission(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] checkPermission() CALLED")
-        
-        let micStatus: String
-        let micRaw = AVAudioSession.sharedInstance().recordPermission
-        switch micRaw {
-        case .granted:
-            micStatus = "granted"
-        case .denied:
-            micStatus = "denied"
-        case .undetermined:
-            micStatus = "unknown"
-        @unknown default:
-            micStatus = "unknown"
-        }
-        NSLog("[SttPlugin]   Microphone: \(micStatus) (raw: \(micRaw.rawValue))")
-        
-        let speechStatus: String
-        let speechRaw = SFSpeechRecognizer.authorizationStatus()
-        switch speechRaw {
-        case .authorized:
-            speechStatus = "granted"
-        case .denied, .restricted:
-            speechStatus = "denied"
-        case .notDetermined:
-            speechStatus = "unknown"
-        @unknown default:
-            speechStatus = "unknown"
-        }
-        NSLog("[SttPlugin]   Speech recognition: \(speechStatus) (raw: \(speechRaw.rawValue))")
-        
         invoke.resolve([
-            "microphone": micStatus,
-            "speechRecognition": speechStatus
+            "microphone": micPermissionString(),
+            "speechRecognition": speechPermissionString()
         ])
     }
-    
+
     @objc public func requestPermission(_ invoke: Invoke) throws {
-        NSLog("[SttPlugin] requestPermission() CALLED")
-        
-        let group = DispatchGroup()
-        
-        var micResult = "unknown"
-        var speechResult = "unknown"
-        
-        group.enter()
-        NSLog("[SttPlugin]   Requesting microphone permission...")
-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
-            micResult = granted ? "granted" : "denied"
-            NSLog("[SttPlugin]   Microphone result: \(micResult)")
-            group.leave()
-        }
-        
-        group.enter()
-        NSLog("[SttPlugin]   Requesting speech recognition permission...")
-        SFSpeechRecognizer.requestAuthorization { status in
-            switch status {
-            case .authorized:
-                speechResult = "granted"
-            case .denied, .restricted:
-                speechResult = "denied"
-            case .notDetermined:
-                speechResult = "unknown"
-            @unknown default:
-                speechResult = "unknown"
-            }
-            NSLog("[SttPlugin]   Speech recognition result: \(speechResult)")
-            group.leave()
-        }
-        
-        group.notify(queue: .main) {
-            NSLog("[SttPlugin]   Final results - mic: \(micResult), speech: \(speechResult)")
+        requestPermissionsInOrder { mic, speech in
             invoke.resolve([
-                "microphone": micResult,
-                "speechRecognition": speechResult
+                "microphone": mic,
+                "speechRecognition": speech
             ])
         }
     }
-    
-    // MARK: - Private Methods
-    
-    private func startRecognition(config: ListenConfig) throws {
-        NSLog("[SttPlugin] startRecognition called")
-        
-        // Reset manual stop flag when starting new recognition
-        isManualStop = false
-        
-        recognitionTask?.cancel()
-        recognitionTask = nil
-        
-        NSLog("[SttPlugin] Configuring audio session...")
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-            NSLog("[SttPlugin] Audio session configured successfully")
-        } catch {
-            NSLog("[SttPlugin] Audio session configuration failed: \(error)")
-            throw error
+
+    // MARK: - Permissions
+
+    /// Mapping lives in `SttCore` so the exact strings Rust deserialises
+    /// are covered by tests that run without an iOS device.
+    private func micPermissionString() -> String {
+        SpeechVocabulary.microphoneStatus(
+            recordPermissionRawValue: UInt(
+                bitPattern: Int(AVAudioSession.sharedInstance().recordPermission.rawValue))
+        ).rawValue
+    }
+
+    private func speechPermissionString() -> String {
+        SpeechVocabulary.speechStatus(
+            authorizationRawValue: SFSpeechRecognizer.authorizationStatus().rawValue
+        ).rawValue
+    }
+
+    /// Requests microphone access, then speech access, never both at once.
+    private func requestPermissionsInOrder(completion: @escaping (String, String) -> Void) {
+        let finish: (String, String) -> Void = { mic, speech in
+            DispatchQueue.main.async { completion(mic, speech) }
         }
-        
-        if audioEngine == nil {
-            NSLog("[SttPlugin] Creating new audio engine")
-            audioEngine = AVAudioEngine()
-        }
-        
-        guard let audioEngine = audioEngine else {
-            NSLog("[SttPlugin] Audio engine is nil")
-            throw NSError(domain: "SttPlugin", code: -1, userInfo: [NSLocalizedDescriptionKey: "Audio engine not initialized"])
-        }
-        
-        NSLog("[SttPlugin] Creating recognition request...")
-        recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
-        
-        guard let recognitionRequest = recognitionRequest else {
-            NSLog("[SttPlugin] Recognition request is nil")
-            throw NSError(domain: "SttPlugin", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to create recognition request"])
-        }
-        
-        recognitionRequest.shouldReportPartialResults = config.interimResults ?? true
-        
-        if #available(iOS 13, *) {
-            let useOnDevice = config.onDevice ?? false
-            if useOnDevice {
-                // Check if on-device recognition is supported for this locale
-                if speechRecognizer?.supportsOnDeviceRecognition == true {
-                    recognitionRequest.requiresOnDeviceRecognition = true
-                    NSLog("[SttPlugin] Using on-device recognition (offline)")
-                } else {
-                    NSLog("[SttPlugin] On-device recognition not available for this language, using server")
-                    recognitionRequest.requiresOnDeviceRecognition = false
-                }
-            } else {
-                recognitionRequest.requiresOnDeviceRecognition = false
+
+        let requestSpeech: (String) -> Void = { [weak self] mic in
+            guard let self else { return }
+            guard SFSpeechRecognizer.authorizationStatus() == .notDetermined else {
+                finish(mic, self.speechPermissionString())
+                return
+            }
+            SFSpeechRecognizer.requestAuthorization { _ in
+                finish(mic, self.speechPermissionString())
             }
         }
-        
-        let inputNode = audioEngine.inputNode
-        NSLog("[SttPlugin] Input node obtained")
-        
+
+        guard AVAudioSession.sharedInstance().recordPermission == .undetermined else {
+            requestSpeech(micPermissionString())
+            return
+        }
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] _ in
+            guard let self else { return }
+            requestSpeech(self.micPermissionString())
+        }
+    }
+
+    // MARK: - Recognition lifecycle
+
+    private func startRecognition(config: ListenConfig) throws {
+        isManualStop = false
+        recognitionTask?.cancel()
+        recognitionTask = nil
+
+        let audioSession = AVAudioSession.sharedInstance()
+        try audioSession.setCategory(
+            .playAndRecord,
+            mode: .measurement,
+            options: [.defaultToSpeaker, .allowBluetooth]
+        )
+        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+
+        if audioEngine == nil {
+            audioEngine = AVAudioEngine()
+        }
+        guard let audioEngine else {
+            throw NSError(
+                domain: "SttPlugin", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Audio engine not initialized"]
+            )
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        recognitionRequest = request
+        request.shouldReportPartialResults = config.interimResults ?? true
+
+        if #available(iOS 13, *) {
+            let wantsOnDevice = config.onDevice ?? false
+            request.requiresOnDeviceRecognition =
+                wantsOnDevice && (speechRecognizer?.supportsOnDeviceRecognition ?? false)
+            if wantsOnDevice && !request.requiresOnDeviceRecognition {
+                NSLog("[SttPlugin] On-device recognition unavailable for this locale, using server")
+            }
+        }
+
         guard let recognizer = speechRecognizer else {
-            NSLog("[SttPlugin] Speech recognizer is nil")
-            throw NSError(domain: "SttPlugin", code: -1, userInfo: [NSLocalizedDescriptionKey: "Speech recognizer not available"])
+            throw NSError(
+                domain: "SttPlugin", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Speech recognizer not available"]
+            )
         }
-        
+
         currentConfig = config
-        
-        NSLog("[SttPlugin] Starting recognition task...")
-        recognitionTask = recognizer.recognitionTask(with: recognitionRequest, delegate: self)
-        
+        recognitionTask = recognizer.recognitionTask(with: request, delegate: self)
+
+        let inputNode = audioEngine.inputNode
         let recordingFormat = inputNode.outputFormat(forBus: 0)
-        NSLog("[SttPlugin] Recording format: \(recordingFormat)")
-        
-        do {
-            inputNode.removeTap(onBus: 0)
-        } catch {
-            NSLog("[SttPlugin] No existing tap to remove")
-        }
-        
+        inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
             self?.recognitionRequest?.append(buffer)
         }
-        NSLog("[SttPlugin] Tap installed on input node")
-        
+
         audioEngine.prepare()
-        NSLog("[SttPlugin] Audio engine prepared")
-        
         try audioEngine.start()
-        NSLog("[SttPlugin] Audio engine started")
-        
+
         isListening = true
         trigger("stateChange", data: ["state": "listening"] as JSObject)
-        NSLog("[SttPlugin] Recognition started, isListening = true")
-        
-        // Setup maxDuration timer if configured
-        if let maxDuration = config.maxDuration, maxDuration > 0 {
-            NSLog("[SttPlugin] Setting up maxDuration timer: \(maxDuration)ms")
-            maxDurationTimer?.cancel()
-            
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self = self, self.isListening else { return }
-                NSLog("[SttPlugin] maxDuration reached, stopping recognition")
-                self.stopRecognition()
-                self.trigger("stateChange", data: ["state": "idle"] as JSObject)
-                self.trigger("error", data: [
-                    "code": "TIMEOUT",
-                    "message": "Maximum duration reached",
-                    "details": "Recognition stopped after maxDuration limit"
-                ] as JSObject)
-            }
-            maxDurationTimer = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(maxDuration), execute: workItem)
-        }
+
+        scheduleMaxDurationTimer(config)
     }
-    
-    private func stopRecognition() {
-        NSLog("[SttPlugin] stopRecognition() CALLED")
-        NSLog("[SttPlugin]   isListening: \(isListening)")
-        NSLog("[SttPlugin]   isManualStop: \(isManualStop)")
-        
-        // Cancel maxDuration timer
+
+    private func scheduleMaxDurationTimer(_ config: ListenConfig) {
         maxDurationTimer?.cancel()
         maxDurationTimer = nil
-        NSLog("[SttPlugin]   Max duration timer cancelled")
-        
+        guard let maxDuration = config.maxDuration, maxDuration > 0 else { return }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isListening else { return }
+            NSLog("[SttPlugin] maxDuration reached")
+            // Same treatment as a manual stop: keep the transcript, but
+            // tell the caller why the session ended.
+            self.isManualStop = true
+            self.finishCapture()
+            self.trigger("stateChange", data: ["state": "processing"] as JSObject)
+            self.trigger("error", data: [
+                "code": "TIMEOUT",
+                "message": "Maximum duration reached",
+                "details": "Recognition stopped after maxDuration limit"
+            ] as JSObject)
+        }
+        maxDurationTimer = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(maxDuration), execute: workItem)
+    }
+
+    /// Stops feeding audio and lets the recognition task drain, so the
+    /// final transcription is still delivered.
+    private func finishCapture() {
+        maxDurationTimer?.cancel()
+        maxDurationTimer = nil
+
         audioEngine?.stop()
         audioEngine?.inputNode.removeTap(onBus: 0)
-        NSLog("[SttPlugin]   Audio engine stopped, tap removed")
-        
+
         recognitionRequest?.endAudio()
         recognitionRequest = nil
-        NSLog("[SttPlugin]   Recognition request ended")
-        
-        recognitionTask?.cancel()
-        recognitionTask = nil
-        NSLog("[SttPlugin]   Recognition task cancelled")
-        
+
         isListening = false
+    }
+
+    /// Drops the audio session and per-session state. Called once the task
+    /// has actually finished.
+    private func releaseSession() {
+        finishCapture()
+        recognitionTask = nil
         currentConfig = nil
-        
-        // Reset manual stop flag after cleanup
-        isManualStop = false
-        
-        // Deactivate audio session - log errors but don't throw since we're in cleanup
+
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            NSLog("[SttPlugin]   Audio session deactivated successfully")
         } catch {
-            NSLog("[SttPlugin]   Failed to deactivate audio session: \(error.localizedDescription)")
-            // Don't throw here since deactivation failure is not critical during cleanup
+            NSLog("[SttPlugin] Failed to deactivate audio session: \(error.localizedDescription)")
         }
-        NSLog("[SttPlugin]   stopRecognition() complete")
+    }
+
+    /// Tears the session down immediately, discarding any pending result.
+    /// Used when the audio path is gone (interruption, route change).
+    private func abortRecognition() {
+        recognitionTask?.cancel()
+        releaseSession()
+    }
+
+    private func emitResult(transcript: String, confidence: Float?, isFinal: Bool) {
+        var eventData: JSObject = [
+            "transcript": transcript,
+            "isFinal": isFinal
+        ]
+        if let confidence {
+            eventData["confidence"] = confidence
+        }
+        self.trigger("result", data: eventData)
     }
 }
 

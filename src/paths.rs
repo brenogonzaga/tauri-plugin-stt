@@ -10,6 +10,20 @@ use crate::error::Error;
 /// Default subdirectory for Whisper GGML models within app_data_dir
 const MODELS_SUBDIR: &str = "whisper-models";
 
+/// Resolves the models directory without creating it.
+///
+/// Split from [`get_models_dir`] so plugin startup can fail loudly when
+/// `app_data_dir()` is unresolvable, instead of silently scattering
+/// multi-gigabyte model files into the process working directory.
+#[allow(dead_code)]
+pub(crate) fn models_dir_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Error> {
+    let base_path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| Error::ConfigError(format!("Could not determine app data directory: {e}")))?;
+    Ok(base_path.join(MODELS_SUBDIR))
+}
+
 /// Gets the models directory for Whisper speech recognition models.
 ///
 /// Uses `app_data_dir()` as base directory — these are large files
@@ -22,12 +36,7 @@ const MODELS_SUBDIR: &str = "whisper-models";
 /// ```
 #[allow(dead_code)]
 pub fn get_models_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Error> {
-    let base_path = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| Error::ConfigError(format!("Could not determine app data directory: {e}")))?;
-
-    let full_path = base_path.join(MODELS_SUBDIR);
+    let full_path = models_dir_path(app)?;
 
     create_dir_all(&full_path).map_err(|e| {
         Error::ConfigError(format!(

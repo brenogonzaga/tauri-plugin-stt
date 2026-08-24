@@ -30,6 +30,17 @@ android {
     kotlinOptions {
         jvmTarget = "1.8"
     }
+    testOptions {
+        // Framework constants (Build.VERSION.SDK_INT and friends) read as
+        // defaults instead of throwing "not mocked" in JVM unit tests.
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+tasks.withType<Test>().configureEach {
+    // Without this a filtered or up-to-date run prints nothing and looks
+    // identical to a green run that never executed a single test.
+    testLogging { events("passed", "skipped", "failed") }
 }
 
 dependencies {

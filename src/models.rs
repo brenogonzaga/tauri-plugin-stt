@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub type LanguageCode = String;
 
 /// Configuration for starting speech recognition
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenConfig {
     /// Language code for recognition (e.g., "en-US", "pt-BR")
@@ -29,10 +29,36 @@ pub struct ListenConfig {
     #[serde(default, rename = "maxAlternatives")]
     pub max_alternatives: Option<u32>,
 
-    /// Use on-device recognition only (iOS 13+, no network required)
-    /// When true, recognition works offline but may be less accurate
+    /// Use on-device recognition only (iOS 13+, Android 6+; no network
+    /// required). When true, recognition works offline but may be less
+    /// accurate. Ignored on desktop — Whisper is always on-device.
     #[serde(default, rename = "onDevice")]
     pub on_device: bool,
+
+    /// Whether the result event should carry the captured utterance as
+    /// base64 WAV (desktop only). Defaults to `true` for backwards
+    /// compatibility; turn it off for long captures, where the payload
+    /// reaches tens of megabytes on a single IPC message.
+    #[serde(default = "default_true", rename = "includeAudio")]
+    pub include_audio: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            language: None,
+            interim_results: false,
+            continuous: false,
+            max_duration: 0,
+            max_alternatives: None,
+            on_device: false,
+            include_audio: true,
+        }
+    }
 }
 
 /// Recognition state

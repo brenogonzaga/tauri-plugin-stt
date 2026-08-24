@@ -67,6 +67,9 @@ impl<R: Runtime> Stt<R> {
             .map_err(Into::into)
     }
 
+    /// Empty by design: mobile transcribes with the OS speech engine, so
+    /// there is no Whisper catalogue to manage. Kept non-failing because
+    /// the UI lists models on every platform to decide what to render.
     pub fn list_models(&self, _include_advanced: bool) -> crate::Result<WhisperModelsResponse> {
         Ok(WhisperModelsResponse {
             models: Vec::new(),
@@ -77,18 +80,30 @@ impl<R: Runtime> Stt<R> {
     }
 
     pub fn install_model(&self, _id: String) -> crate::Result<()> {
-        Ok(())
+        Err(unsupported())
     }
 
     pub fn remove_model(&self, _id: String) -> crate::Result<()> {
-        Ok(())
+        Err(unsupported())
     }
 
     pub fn set_active_model(&self, _id: String) -> crate::Result<()> {
-        Ok(())
+        Err(unsupported())
     }
 
+    /// Idempotent no-op: there is no Whisper context resident on mobile,
+    /// so "release it" is already true.
     pub fn unload_model(&self) -> crate::Result<()> {
         Ok(())
     }
+}
+
+/// Model management is desktop-only. Rejecting explicitly beats returning
+/// `Ok(())`: shared frontend code would otherwise believe a download
+/// succeeded and gate the recording UI on a model that will never exist.
+fn unsupported() -> crate::Error {
+    crate::Error::NotAvailable(
+        "Whisper model management is desktop-only; mobile uses the built-in OS speech engine"
+            .into(),
+    )
 }

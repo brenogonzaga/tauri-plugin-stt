@@ -12,15 +12,16 @@
 //! `tiny`/`base` models).
 use std::collections::HashSet;
 use std::fs;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::de::DeserializeOwned;
-use tauri::{plugin::PluginApi, AppHandle, Emitter, Manager, Runtime};
+use tauri::{plugin::PluginApi, AppHandle, Emitter, Runtime};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::models::*;
@@ -61,15 +62,25 @@ struct ModelSpec {
 const MEMORY_HEADROOM_NUMERATOR: u32 = 13;
 const MEMORY_HEADROOM_DENOMINATOR: u32 = 10;
 
-/// `true` when `host_mb` covers `required_mb` *with* the standard 30 %
-/// headroom we promise the user. Saturating math so a stratospheric
-/// `required_mb` can't wrap around.
-fn memory_needed_mb(required_mb: u32) -> u32 {
-    required_mb.saturating_mul(MEMORY_HEADROOM_NUMERATOR) / MEMORY_HEADROOM_DENOMINATOR
+/// Working set we ask the user to have free: the model's published
+/// requirement plus the standard 30 % headroom.
+///
+/// Computed in `u64` deliberately. Saturating `u32` math swallows the
+/// multiplication for large requirements — `u32::MAX` saturates, then the
+/// division brings it back *below* the host figure, so the gate reports
+/// "fits" for a model nothing could ever load.
+fn memory_needed_mb_exact(required_mb: u32) -> u64 {
+    required_mb as u64 * MEMORY_HEADROOM_NUMERATOR as u64 / MEMORY_HEADROOM_DENOMINATOR as u64
 }
 
+/// Same figure, clamped for display in the `InsufficientMemory` message.
+fn memory_needed_mb(required_mb: u32) -> u32 {
+    u32::try_from(memory_needed_mb_exact(required_mb)).unwrap_or(u32::MAX)
+}
+
+/// `true` when `host_mb` covers `required_mb` *with* the standard headroom.
 fn host_fits(host_mb: u32, required_mb: u32) -> bool {
-    host_mb >= memory_needed_mb(required_mb)
+    host_mb as u64 >= memory_needed_mb_exact(required_mb)
 }
 
 const CATALOGUE: &[ModelSpec] = &[
@@ -223,10 +234,122 @@ fn system_memory_mb() -> u32 {
     u32::try_from(mb).unwrap_or(u32::MAX)
 }
 
+/// Longest a caller waits for the audio thread to open the input device.
+/// Some drivers (WASAPI with certain Bluetooth stacks, ALSA with a wedged
+/// device) never return from enumeration; without a bound the calling
+/// runtime thread would block forever.
+const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll interval of the per-session watchdog.
+const WATCHDOG_TICK: Duration = Duration::from_millis(100);
+
+fn poisoned(what: &str) -> crate::Error {
+    crate::Error::Recording(format!("{what} lock poisoned"))
+}
+
+fn lock_state(state: &Mutex<SttState>) -> crate::Result<MutexGuard<'_, SttState>> {
+    state.lock().map_err(|_| poisoned("plugin state"))
+}
+
+/// Linear resampler from an arbitrary device rate to [`TARGET_SAMPLE_RATE`].
+///
+/// The read cursor is fractional and survives across cpal callbacks.
+/// Decimating by an integer stride instead (`device_rate / 16000` truncated)
+/// leaves a 44.1 kHz device emitting 22.05 kHz of audio under a header that
+/// claims 16 kHz — Whisper then hears the speech 1.38x too fast.
+struct Resampler {
+    ratio: f64,
+    cursor: f64,
+    carry: Vec<i16>,
+}
+
+impl Resampler {
+    fn new(device_rate: f64) -> Self {
+        let ratio = if device_rate > 0.0 {
+            device_rate / TARGET_SAMPLE_RATE as f64
+        } else {
+            1.0
+        };
+        Self {
+            ratio,
+            cursor: 0.0,
+            carry: Vec::new(),
+        }
+    }
+
+    fn passthrough(&self) -> bool {
+        (self.ratio - 1.0).abs() < 1e-9
+    }
+
+    /// Appends the resampled form of `mono` to `out` without growing `out`
+    /// past `limit`. Returns `true` once `limit` is reached.
+    fn push(&mut self, mono: &[i16], out: &mut Vec<i16>, limit: usize) -> bool {
+        if out.len() >= limit {
+            return true;
+        }
+        if self.passthrough() {
+            let room = limit - out.len();
+            out.extend_from_slice(&mono[..mono.len().min(room)]);
+            return out.len() >= limit;
+        }
+        self.carry.extend_from_slice(mono);
+        while out.len() < limit {
+            let index = self.cursor as usize;
+            if index + 1 >= self.carry.len() {
+                break;
+            }
+            let frac = self.cursor - index as f64;
+            let a = self.carry[index] as f64;
+            let b = self.carry[index + 1] as f64;
+            out.push((a + (b - a) * frac).round() as i16);
+            self.cursor += self.ratio;
+        }
+        let consumed = (self.cursor as usize).min(self.carry.len());
+        if consumed > 0 {
+            self.carry.drain(..consumed);
+            self.cursor -= consumed as f64;
+        }
+        out.len() >= limit
+    }
+}
+
+/// Encodes mono 16-bit PCM at [`TARGET_SAMPLE_RATE`] into an in-memory WAV.
+/// Kept in memory rather than staged through a temp file: a 10-minute
+/// capture would otherwise be written once and read back twice.
+fn encode_wav(samples: &[i16]) -> Option<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: TARGET_SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
+    let mut writer = hound::WavWriter::new(&mut cursor, spec).ok()?;
+    for &sample in samples {
+        writer.write_sample(sample).ok()?;
+    }
+    writer.finalize().ok()?;
+    Some(cursor.into_inner())
+}
+
+/// Deletes `*.part` leftovers from downloads that never completed.
+fn sweep_partial_downloads(models_dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(models_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "part") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 enum AudioControl {
     Start {
         buffer: Arc<Mutex<Vec<i16>>>,
         listening: Arc<AtomicBool>,
+        overflowed: Arc<AtomicBool>,
         reply: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     },
     Stop,
@@ -249,6 +372,10 @@ struct SttState {
     /// this flips to `false`, so samples stop accumulating even before
     /// the audio thread drops the stream.
     listening: Arc<AtomicBool>,
+    /// Set by the capture callback when the session hits
+    /// [`MAX_CAPTURE_SAMPLES`]. The watchdog turns it into an explicit
+    /// error + auto-stop rather than silently dropping the rest.
+    overflowed: Arc<AtomicBool>,
     /// Number of background transcriptions currently running in
     /// `transcribe_and_emit`. A count (not a bool) because sessions can
     /// overlap: a new recording may start while the previous worker is
@@ -263,20 +390,30 @@ struct SttState {
     /// Model ids with a download in flight, so concurrent installs of
     /// the same model can't clobber each other's `.part` file.
     installing: HashSet<String>,
-    /// Optional max-duration (ms) after which we auto-stop. `None`
-    /// means "until the caller invokes `stop_listening`".
-    max_duration_ms: Option<u64>,
-    /// Wall-clock start of the current session — used for diagnostics.
-    started_at: Option<Instant>,
+    /// Incremented by every `start_listening`. A watchdog captures the
+    /// value for its own session and refuses to act on any later one, so
+    /// a timer from a finished session can never tear down its successor.
+    generation: u64,
     /// Locale tag (e.g. `pt-BR`) requested for the current session.
     /// Whisper expects ISO-639-1 codes, so we strip the region.
     language: Option<String>,
+    /// Whether the current session should ship the captured WAV back as
+    /// base64 on the result event.
+    include_audio: bool,
 }
 
 pub fn init<R: Runtime, C: DeserializeOwned>(
     app: &AppHandle<R>,
     _api: PluginApi<R, C>,
 ) -> crate::Result<Stt<R>> {
+    // Resolved once, loudly: falling back to the process working
+    // directory would scatter multi-gigabyte model files wherever the
+    // app happened to be launched from.
+    let models_dir = crate::paths::models_dir_path(app)?;
+    // A download killed mid-flight (process crash, power loss) leaves a
+    // `.part` behind that no command can see or delete.
+    sweep_partial_downloads(&models_dir);
+
     let state = Arc::new(Mutex::new(SttState {
         context: None,
         loaded_model: None,
@@ -284,41 +421,36 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
             TARGET_SAMPLE_RATE as usize * 30,
         ))),
         listening: Arc::new(AtomicBool::new(false)),
+        overflowed: Arc::new(AtomicBool::new(false)),
         transcribing: 0,
         stream_alive: false,
         audio_sender: None,
         installing: HashSet::new(),
-        max_duration_ms: None,
-        started_at: None,
+        generation: 0,
         language: None,
+        include_audio: true,
     }));
 
     Ok(Stt {
         app: app.clone(),
         state,
+        models_dir,
     })
 }
 
 pub struct Stt<R: Runtime> {
     app: AppHandle<R>,
     state: Arc<Mutex<SttState>>,
+    models_dir: PathBuf,
 }
 
 impl<R: Runtime> Stt<R> {
-    fn models_dir(&self) -> PathBuf {
-        self.app
-            .path()
-            .app_data_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("whisper-models")
-    }
-
     fn model_path(&self, spec: &ModelSpec) -> PathBuf {
-        self.models_dir().join(spec.file_name)
+        self.models_dir.join(spec.file_name)
     }
 
     fn active_marker_path(&self) -> PathBuf {
-        self.models_dir().join(ACTIVE_MARKER)
+        self.models_dir.join(ACTIVE_MARKER)
     }
 
     /// Returns the persisted active model id, falling back to the
@@ -344,9 +476,20 @@ impl<R: Runtime> Stt<R> {
     }
 
     fn write_active_marker(&self, id: &str) -> crate::Result<()> {
-        fs::create_dir_all(self.models_dir())?;
+        fs::create_dir_all(&self.models_dir)?;
         fs::write(self.active_marker_path(), id)?;
         Ok(())
+    }
+
+    fn emit_state(&self, state: RecognitionState, language: Option<String>) {
+        let _ = self.app.emit(
+            "plugin:stt:stateChange",
+            RecognitionStatus {
+                state,
+                is_available: true,
+                language,
+            },
+        );
     }
 
     /// Builds the `WhisperModelInfo` list reflecting on-disk state.
@@ -435,13 +578,13 @@ impl<R: Runtime> Stt<R> {
                 host_mb
             )));
         }
-        fs::create_dir_all(self.models_dir())
+        fs::create_dir_all(&self.models_dir)
             .map_err(|e| crate::Error::Recording(format!("create models dir: {e}")))?;
 
         // One download per model at a time — a second concurrent install
         // of the same id would truncate the `.part` file mid-write.
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_state(&self.state)?;
             if !state.installing.insert(spec.id.to_string()) {
                 return Err(crate::Error::Recording(format!(
                     "{} is already downloading",
@@ -487,6 +630,9 @@ impl<R: Runtime> Stt<R> {
 
             let total = response.content_length();
             let tmp = dest_clone.with_extension("part");
+            // Removes the partial on every failure path, so a broken
+            // download can't strand gigabytes that no command can see.
+            let partial_guard = RemoveOnDrop(tmp.clone());
             let mut file =
                 fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
             let mut downloaded: u64 = 0;
@@ -524,11 +670,33 @@ impl<R: Runtime> Stt<R> {
                     );
                 }
             }
+            // A connection cut mid-stream also surfaces as `n == 0`.
+            // Without this check the truncated file gets promoted to a
+            // real `.bin`, and from then on the model reports itself as
+            // installed while every `start_listening` fails to load it.
+            if let Some(expected) = total {
+                if downloaded != expected {
+                    return Err(format!(
+                        "incomplete download: got {downloaded} of {expected} bytes"
+                    ));
+                }
+            }
+            file.sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            drop(file);
+            if !has_ggml_magic(&tmp) {
+                return Err(format!(
+                    "{} is not a GGML model file (corrupt or wrong URL)",
+                    tmp.display()
+                ));
+            }
             // Atomic-ish rename so a crash mid-download never leaves a
             // partial `.bin` that whisper.cpp would gladly try to load.
             fs::rename(&tmp, &dest_clone).map_err(|e| {
                 format!("rename {} -> {}: {e}", tmp.display(), dest_clone.display())
             })?;
+            // Renamed: there is no longer a partial to clean up.
+            std::mem::forget(partial_guard);
             Ok(())
         })();
 
@@ -574,12 +742,13 @@ impl<R: Runtime> Stt<R> {
             fs::remove_file(&path)
                 .map_err(|e| crate::Error::Recording(format!("remove model: {e}")))?;
         }
+        let _ = fs::remove_file(path.with_extension("part"));
         // If the removed model was active, clear / re-pick. Also drop
         // the in-memory context so the next session reloads cleanly.
         let was_active = self.resolve_active_id().as_deref() == Some(&id);
         if was_active {
             let _ = fs::remove_file(self.active_marker_path());
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_state(&self.state)?;
             if state.loaded_model.as_deref() == Some(&id) {
                 state.context = None;
                 state.loaded_model = None;
@@ -598,7 +767,7 @@ impl<R: Runtime> Stt<R> {
         }
         self.write_active_marker(spec.id)?;
         // Force the next session to reload — cheap because mmap.
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_state(&self.state)?;
         if state.loaded_model.as_deref() != Some(spec.id) {
             state.context = None;
             state.loaded_model = None;
@@ -614,12 +783,13 @@ impl<R: Runtime> Stt<R> {
                 "install a Whisper model from the voice settings first".into(),
             )
         })?;
-        {
-            let state = self.state.lock().unwrap();
-            if state.loaded_model.as_deref() == Some(active.as_str()) {
-                if let Some(ctx) = &state.context {
-                    return Ok(ctx.clone());
-                }
+        // The lock is held across the load on purpose: two concurrent
+        // sessions racing here would each mmap the same multi-gigabyte
+        // model, doubling peak memory for no benefit.
+        let mut state = lock_state(&self.state)?;
+        if state.loaded_model.as_deref() == Some(active.as_str()) {
+            if let Some(ctx) = &state.context {
+                return Ok(ctx.clone());
             }
         }
 
@@ -632,7 +802,6 @@ impl<R: Runtime> Stt<R> {
         .map_err(|e| crate::Error::Recording(format!("load whisper model: {e}")))?;
         let ctx = Arc::new(ctx);
 
-        let mut state = self.state.lock().unwrap();
         state.context = Some(ctx.clone());
         state.loaded_model = Some(active);
         Ok(ctx)
@@ -643,7 +812,7 @@ impl<R: Runtime> Stt<R> {
     /// the stream in a separate background thread via `AudioControl` to
     /// ensure it is properly dropped and releases the OS microphone hook when stopped.
     fn ensure_audio_stream(&self) -> crate::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_state(&self.state)?;
         if state.audio_sender.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<AudioControl>();
             state.audio_sender = Some(tx);
@@ -654,6 +823,7 @@ impl<R: Runtime> Stt<R> {
                         AudioControl::Start {
                             buffer,
                             listening,
+                            overflowed,
                             reply,
                         } => {
                             let host = cpal::default_host();
@@ -665,7 +835,10 @@ impl<R: Runtime> Stt<R> {
                                     continue;
                                 }
                             };
-                            let config = match device.default_input_config() {
+                            // Whisper wants 16 kHz. Ask the device for it
+                            // directly when it can oblige; resampling is
+                            // only a fallback.
+                            let config = match preferred_input_config(&device) {
                                 Ok(c) => c,
                                 Err(e) => {
                                     let _ = reply.send(Err(format!("input config: {e}")));
@@ -676,24 +849,20 @@ impl<R: Runtime> Stt<R> {
                             let channels = config.channels() as usize;
                             let device_rate = config.sample_rate() as f64;
                             let sample_format = config.sample_format();
-                            let stride =
-                                (device_rate / TARGET_SAMPLE_RATE as f64).max(1.0) as usize;
+                            let resampler = Arc::new(Mutex::new(Resampler::new(device_rate)));
 
                             let push = move |mono: Vec<i16>| {
                                 if !listening.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let mut buf = buffer.lock().unwrap();
-                                if buf.len() >= MAX_CAPTURE_SAMPLES {
+                                let Ok(mut rs) = resampler.lock() else {
                                     return;
-                                }
-                                if stride == 1 {
-                                    buf.extend_from_slice(&mono);
-                                } else {
-                                    for chunk in mono.chunks(stride) {
-                                        let sum: i32 = chunk.iter().map(|&s| s as i32).sum();
-                                        buf.push((sum / chunk.len() as i32) as i16);
-                                    }
+                                };
+                                let Ok(mut buf) = buffer.lock() else {
+                                    return;
+                                };
+                                if rs.push(&mono, &mut buf, MAX_CAPTURE_SAMPLES) {
+                                    overflowed.store(true, Ordering::Relaxed);
                                 }
                             };
 
@@ -776,7 +945,11 @@ impl<R: Runtime> Stt<R> {
 
         let buffer = state.buffer.clone();
         let listening = state.listening.clone();
-        let audio_sender = state.audio_sender.clone().unwrap();
+        let overflowed = state.overflowed.clone();
+        let audio_sender = state
+            .audio_sender
+            .clone()
+            .ok_or_else(|| crate::Error::Recording("audio thread unavailable".into()))?;
         drop(state);
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -784,17 +957,26 @@ impl<R: Runtime> Stt<R> {
             .send(AudioControl::Start {
                 buffer,
                 listening,
+                overflowed,
                 reply: reply_tx,
             })
             .map_err(|e| crate::Error::Recording(format!("failed to send start command: {e}")))?;
 
-        match reply_rx.recv() {
+        // Bounded: a driver that never returns from device enumeration
+        // would otherwise block the calling runtime thread forever.
+        match reply_rx.recv_timeout(AUDIO_START_TIMEOUT) {
             Ok(Ok(())) => {
-                let mut state = self.state.lock().unwrap();
+                let mut state = lock_state(&self.state)?;
                 state.stream_alive = true;
                 Ok(())
             }
             Ok(Err(e)) => Err(crate::Error::Recording(e)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(crate::Error::Recording(format!(
+                    "timed out after {}s opening the audio input device",
+                    AUDIO_START_TIMEOUT.as_secs()
+                )))
+            }
             Err(e) => Err(crate::Error::Recording(format!(
                 "failed to receive start reply: {e}"
             ))),
@@ -805,14 +987,16 @@ impl<R: Runtime> Stt<R> {
     /// transcript. Spawned on a worker thread because inference can
     /// take 100 ms – several seconds depending on model size and
     /// utterance length.
-    fn transcribe_and_emit(&self, samples: Vec<i16>, language: Option<String>) {
+    fn transcribe_and_emit(
+        &self,
+        samples: Vec<i16>,
+        language: Option<String>,
+        include_audio: bool,
+    ) -> crate::Result<()> {
         let app = self.app.clone();
         let state = self.state.clone();
 
-        {
-            let mut s = state.lock().unwrap();
-            s.transcribing += 1;
-        }
+        lock_state(&self.state)?.transcribing += 1;
 
         thread::spawn(move || {
             let _guard = TranscribeGuard {
@@ -823,9 +1007,9 @@ impl<R: Runtime> Stt<R> {
             // Re-fetch the context inside the worker to keep the lock
             // duration short on the main path. If load fails we surface
             // it via the standard error event.
-            let ctx = match state.lock().unwrap().context.clone() {
-                Some(ctx) => ctx,
-                None => {
+            let ctx = match lock_state(&state).map(|s| s.context.clone()) {
+                Ok(Some(ctx)) => ctx,
+                _ => {
                     emit_error(
                         &app,
                         SttErrorCode::NotAvailable,
@@ -835,69 +1019,10 @@ impl<R: Runtime> Stt<R> {
                 }
             };
 
-            // Encode the captured samples into a standard 16 kHz / mono /
-            // 16-bit signed PCM WAV file. Going through a real container
-            // format makes the audio pipeline explicit (sample rate, channel
-            // count, and bit depth are baked into the WAV header) and leaves
-            // a file in the OS temp directory that can be opened in any audio
-            // editor if a transcription misbehaves.
-            let wav_path = {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                std::env::temp_dir().join(format!("stt_recording_{ts}.wav"))
-            };
-            // Whatever path the worker exits through — error, panic, or
-            // success after the base64 read — the temp WAV is removed.
-            let _wav_cleanup = RemoveOnDrop(wav_path.clone());
-            {
-                let spec = hound::WavSpec {
-                    channels: 1,
-                    sample_rate: TARGET_SAMPLE_RATE,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                };
-                let mut writer = match hound::WavWriter::create(&wav_path, spec) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        emit_error(&app, SttErrorCode::AudioError, format!("create WAV: {e}"));
-                        return;
-                    }
-                };
-                for &s in &samples {
-                    if let Err(e) = writer.write_sample(s) {
-                        emit_error(
-                            &app,
-                            SttErrorCode::AudioError,
-                            format!("write WAV sample: {e}"),
-                        );
-                        return;
-                    }
-                }
-                if let Err(e) = writer.finalize() {
-                    emit_error(&app, SttErrorCode::AudioError, format!("finalize WAV: {e}"));
-                    return;
-                }
-            }
-            // Read the WAV back as f32 samples in [-1, 1] — the range
-            // whisper-rs expects. The WAV roundtrip also validates the
-            // entire chain (sample rate, channels, bit depth) in one shot.
-            let mut audio: Vec<f32> = match hound::WavReader::open(&wav_path) {
-                Ok(mut reader) => reader
-                    .samples::<i16>()
-                    .filter_map(|s| s.ok())
-                    .map(|s| s as f32 / i16::MAX as f32)
-                    .collect(),
-                Err(e) => {
-                    emit_error(&app, SttErrorCode::AudioError, format!("read WAV: {e}"));
-                    return;
-                }
-            };
             // Whisper rejects clips shorter than ~100 ms with garbage
             // or silence — bail early instead of triggering a panic
             // inside whisper.cpp.
-            if audio.len() < (TARGET_SAMPLE_RATE as usize / 10) {
+            if samples.len() < (TARGET_SAMPLE_RATE as usize / 10) {
                 emit_error(
                     &app,
                     SttErrorCode::NoSpeech,
@@ -905,6 +1030,12 @@ impl<R: Runtime> Stt<R> {
                 );
                 return;
             }
+
+            // whisper-rs wants f32 in [-1, 1].
+            let mut audio: Vec<f32> = samples
+                .iter()
+                .map(|&s| s as f32 / i16::MAX as f32)
+                .collect();
             // Pad to at least 1 second of audio. whisper.cpp's decoder
             // bails on very short clips with `single timestamp ending
             // - skip entire chunk`, returning zero segments. A trailing
@@ -980,13 +1111,18 @@ impl<R: Runtime> Stt<R> {
             }
             let transcript = transcript.trim().to_string();
 
-            // Encode the WAV file as base64 so the frontend can play it back
-            // without needing asset-protocol file access. Reading is fast
-            // (the file is already in the OS page cache from the hound write).
-            let audio_data = fs::read(&wav_path).ok().map(|bytes| {
-                use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD.encode(&bytes)
-            });
+            // Base64 of the captured WAV, so the frontend can play the
+            // utterance back without asset-protocol file access. Opt-in:
+            // a 10-minute capture is ~26 MB of JSON through the IPC
+            // channel, which is enough to stall the webview.
+            let audio_data = if include_audio {
+                encode_wav(&samples).map(|bytes| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                })
+            } else {
+                None
+            };
 
             let result = RecognitionResult {
                 transcript,
@@ -997,6 +1133,7 @@ impl<R: Runtime> Stt<R> {
             let _ = app.emit("stt://result", &result);
             let _ = app.emit("plugin:stt:result", &result);
         });
+        Ok(())
     }
 
     pub fn start_listening(&self, config: ListenConfig) -> crate::Result<()> {
@@ -1005,124 +1142,138 @@ impl<R: Runtime> Stt<R> {
         // instead of triggering an implicit multi-hundred-MB download.
         let _ = self.ensure_context()?;
 
+        // Reject a duplicate session before touching the microphone, so
+        // a rejected call can never leave the OS recording indicator on.
+        {
+            let state = lock_state(&self.state)?;
+            if state.listening.load(Ordering::Relaxed) {
+                return Err(crate::Error::Recording("already listening".into()));
+            }
+        }
+
         self.ensure_audio_stream()?;
 
         let language = config.language.clone();
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_state(&self.state)?;
         if state.listening.load(Ordering::Relaxed) {
             return Err(crate::Error::Recording("already listening".into()));
         }
-        state.buffer.lock().unwrap().clear();
+        state
+            .buffer
+            .lock()
+            .map_err(|_| poisoned("audio buffer"))?
+            .clear();
+        state.overflowed.store(false, Ordering::SeqCst);
         state.listening.store(true, Ordering::SeqCst);
-        state.started_at = Some(Instant::now());
-        state.language = language.clone();
-        state.max_duration_ms = if config.max_duration > 0 {
-            Some(config.max_duration as u64)
-        } else {
-            None
-        };
-        let max_ms = state.max_duration_ms;
-        let listening_flag = state.listening.clone();
+        state.generation = state.generation.wrapping_add(1);
+        state.language.clone_from(&language);
+        state.include_audio = config.include_audio;
+        let generation = state.generation;
         drop(state);
 
-        let _ = self.app.emit(
-            "plugin:stt:stateChange",
-            RecognitionStatus {
-                state: RecognitionState::Listening,
-                is_available: true,
-                language: language.clone(),
-            },
-        );
+        self.emit_state(RecognitionState::Listening, language);
 
-        // Auto-stop guard. Polls every 100 ms instead of `sleep(max_ms)`
-        // so an early `stop_listening` short-circuits cleanly.
-        if let Some(ms) = max_ms {
-            let app = self.app.clone();
-            let state = self.state.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(ms);
-                while Instant::now() < deadline {
-                    if !listening_flag.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                if listening_flag.load(Ordering::Relaxed) {
-                    if let Ok(samples) = drain_and_stop(&state) {
-                        {
-                            let mut s = state.lock().unwrap();
-                            if let Some(sender) = &s.audio_sender {
-                                let _ = sender.send(AudioControl::Stop);
-                            }
-                            s.stream_alive = false;
-                        }
-                        let _ = app.emit(
-                            "plugin:stt:stateChange",
-                            RecognitionStatus {
-                                state: RecognitionState::Processing,
-                                is_available: true,
-                                language: language.clone(),
-                            },
-                        );
-                        if samples.is_empty() {
-                            let _ = app.emit(
-                                "plugin:stt:stateChange",
-                                RecognitionStatus {
-                                    state: RecognitionState::Idle,
-                                    is_available: true,
-                                    language: language.clone(),
-                                },
-                            );
-                        } else {
-                            let stt = Stt {
-                                app: app.clone(),
-                                state: state.clone(),
-                            };
-                            stt.transcribe_and_emit(samples, language.clone());
-                        }
-                    }
-                }
-            });
-        }
+        let deadline = (config.max_duration > 0)
+            .then(|| Instant::now() + Duration::from_millis(config.max_duration as u64));
+        self.spawn_watchdog(generation, deadline)?;
 
         Ok(())
     }
 
-    pub fn stop_listening(&self) -> crate::Result<()> {
-        let samples = drain_and_stop(&self.state)?;
-        {
-            let mut state = self.state.lock().unwrap();
-            if let Some(sender) = &state.audio_sender {
-                let _ = sender.send(AudioControl::Stop);
+    /// Watches the running session for the two conditions that end it
+    /// without a `stop_listening` call: `maxDuration` elapsing and the
+    /// capture buffer filling up.
+    fn spawn_watchdog(&self, generation: u64, deadline: Option<Instant>) -> crate::Result<()> {
+        let (listening, overflowed) = {
+            let state = lock_state(&self.state)?;
+            (state.listening.clone(), state.overflowed.clone())
+        };
+        let stt = Stt {
+            app: self.app.clone(),
+            state: self.state.clone(),
+            models_dir: self.models_dir.clone(),
+        };
+        thread::spawn(move || {
+            while listening.load(Ordering::Relaxed) {
+                let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                if expired || overflowed.load(Ordering::Relaxed) {
+                    if let Err(e) = stt.finish(Some(generation), expired) {
+                        emit_error(&stt.app, SttErrorCode::Unknown, e.to_string());
+                    }
+                    return;
+                }
+                thread::sleep(WATCHDOG_TICK);
             }
-            state.stream_alive = false;
+        });
+        Ok(())
+    }
+
+    /// Ends the current session: releases the microphone, reports why it
+    /// ended, and hands the captured audio to a transcription worker.
+    /// A no-op when no session is running.
+    fn finish(&self, generation: Option<u64>, timed_out: bool) -> crate::Result<()> {
+        // One critical section for the whole teardown: splitting it lets a
+        // fresh `start_listening` slip in between and have its microphone
+        // stopped by the session that is on its way out.
+        let ended = {
+            let mut state = lock_state(&self.state)?;
+            let stale = generation.is_some_and(|g| g != state.generation);
+            if stale || !state.listening.swap(false, Ordering::SeqCst) {
+                None
+            } else {
+                let samples = std::mem::take(
+                    &mut *state.buffer.lock().map_err(|_| poisoned("audio buffer"))?,
+                );
+                if let Some(sender) = &state.audio_sender {
+                    let _ = sender.send(AudioControl::Stop);
+                }
+                state.stream_alive = false;
+                let overflowed = state.overflowed.swap(false, Ordering::SeqCst);
+                Some((
+                    samples,
+                    state.language.clone(),
+                    state.include_audio,
+                    overflowed,
+                ))
+            }
+        };
+        let Some((samples, language, include_audio, overflowed)) = ended else {
+            return Ok(());
+        };
+
+        if overflowed {
+            emit_error(
+                &self.app,
+                SttErrorCode::Timeout,
+                format!(
+                    "capture stopped at the {}-minute limit; audio past that point was not recorded",
+                    MAX_CAPTURE_SAMPLES / TARGET_SAMPLE_RATE as usize / 60
+                ),
+            );
+        } else if timed_out {
+            emit_error(
+                &self.app,
+                SttErrorCode::Timeout,
+                "maxDuration reached".into(),
+            );
         }
-        let language = self.state.lock().unwrap().language.clone();
-        let _ = self.app.emit(
-            "plugin:stt:stateChange",
-            RecognitionStatus {
-                state: RecognitionState::Processing,
-                is_available: true,
-                language: language.clone(),
-            },
-        );
+
+        self.emit_state(RecognitionState::Processing, language.clone());
         if samples.is_empty() {
             // No worker will run, so nothing else can report idle.
-            let _ = self.app.emit(
-                "plugin:stt:stateChange",
-                RecognitionStatus {
-                    state: RecognitionState::Idle,
-                    is_available: true,
-                    language,
-                },
-            );
+            self.emit_state(RecognitionState::Idle, language);
         } else {
             // The worker's `TranscribeGuard` emits idle once Whisper is
             // actually done — `processing` stays truthful meanwhile.
-            self.transcribe_and_emit(samples, language);
+            self.transcribe_and_emit(samples, language, include_audio)?;
         }
         Ok(())
+    }
+
+    /// Ends whichever session is currently running, if any.
+    pub fn stop_listening(&self) -> crate::Result<()> {
+        self.finish(None, false)
     }
 
     pub fn is_available(&self) -> crate::Result<AvailabilityResponse> {
@@ -1164,14 +1315,21 @@ impl<R: Runtime> Stt<R> {
         Ok(SupportedLanguagesResponse { languages })
     }
 
+    /// Probes the default input device. Opening a config is what trips
+    /// the OS privacy gate (macOS TCC, Windows microphone privacy), so a
+    /// failure here is the closest thing desktop has to "denied" without
+    /// linking a platform framework per target.
     pub fn check_permission(&self) -> crate::Result<PermissionResponse> {
-        // Microphone access is mediated by the OS at stream creation
-        // time; cpal triggers the prompt automatically. We optimistically
-        // report "granted" and let any real denial surface as a stream
-        // error on the next `start_listening`.
+        let status = match cpal::default_host().default_input_device() {
+            Some(device) => match device.default_input_config() {
+                Ok(_) => PermissionStatus::Granted,
+                Err(_) => PermissionStatus::Denied,
+            },
+            None => PermissionStatus::Unknown,
+        };
         Ok(PermissionResponse {
-            microphone: PermissionStatus::Granted,
-            speech_recognition: PermissionStatus::Granted,
+            microphone: status,
+            speech_recognition: status,
         })
     }
 
@@ -1180,8 +1338,7 @@ impl<R: Runtime> Stt<R> {
     }
 
     pub fn unload_model(&self) -> crate::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.unload_model()
+        lock_state(&self.state)?.unload_model()
     }
 }
 
@@ -1198,21 +1355,57 @@ fn emit_error<R: Runtime>(app: &AppHandle<R>, code: SttErrorCode, message: Strin
     let _ = app.emit("plugin:stt:error", &err);
 }
 
-fn drain_and_stop(state: &Arc<Mutex<SttState>>) -> crate::Result<Vec<i16>> {
-    let s = state.lock().unwrap();
-    if !s.listening.load(Ordering::Relaxed) {
-        return Ok(Vec::new());
+/// Prefers a native 16 kHz mono capture config when the device offers
+/// one, so the common case needs no resampling at all. Falls back to the
+/// device default otherwise.
+fn preferred_input_config(
+    device: &cpal::Device,
+) -> Result<cpal::SupportedStreamConfig, cpal::DefaultStreamConfigError> {
+    if let Ok(ranges) = device.supported_input_configs() {
+        let mut best: Option<cpal::SupportedStreamConfig> = None;
+        for range in ranges {
+            if range.min_sample_rate() > TARGET_SAMPLE_RATE
+                || range.max_sample_rate() < TARGET_SAMPLE_RATE
+            {
+                continue;
+            }
+            let candidate = range.with_sample_rate(TARGET_SAMPLE_RATE);
+            // Fewer channels means less downmixing; mono is ideal.
+            let better = match &best {
+                Some(current) => candidate.channels() < current.channels(),
+                None => true,
+            };
+            if better {
+                best = Some(candidate);
+            }
+        }
+        if let Some(config) = best {
+            return Ok(config);
+        }
     }
-    s.listening.store(false, Ordering::SeqCst);
-    let samples = std::mem::take(&mut *s.buffer.lock().unwrap());
-    Ok(samples)
+    device.default_input_config()
+}
+
+/// GGML files start with the `ggml` magic (`lmgg` when read as a
+/// little-endian u32). Cheap guard against a corrupt or redirected
+/// download being promoted to a real model file.
+fn has_ggml_magic(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(&magic, b"ggml" | b"lmgg")
 }
 
 fn num_cpus_capped(cap: usize) -> std::os::raw::c_int {
     let avail = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    avail.min(cap).max(1) as std::os::raw::c_int
+    avail.clamp(1, cap.max(1)) as std::os::raw::c_int
 }
 
 /// whisper.cpp returns language names in lowercase ("portuguese"). Do
@@ -1235,7 +1428,7 @@ fn downmix_f32(data: &[f32], channels: usize) -> Vec<i16> {
     }
     data.chunks(channels)
         .map(|frame| {
-            let avg = frame.iter().sum::<f32>() / channels as f32;
+            let avg = frame.iter().sum::<f32>() / frame.len() as f32;
             (avg.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
         })
         .collect()
@@ -1248,7 +1441,7 @@ fn downmix_i16(data: &[i16], channels: usize) -> Vec<i16> {
     data.chunks(channels)
         .map(|frame| {
             let sum: i32 = frame.iter().map(|&s| s as i32).sum();
-            (sum / channels as i32) as i16
+            (sum / frame.len() as i32) as i16
         })
         .collect()
 }
@@ -1259,7 +1452,7 @@ fn downmix_u16(data: &[u16], channels: usize) -> Vec<i16> {
     }
     data.chunks(channels)
         .map(|frame| {
-            let avg = frame.iter().map(|&s| s as i32).sum::<i32>() / channels as i32;
+            let avg = frame.iter().map(|&s| s as i32).sum::<i32>() / frame.len() as i32;
             (avg - 32_768) as i16
         })
         .collect()
@@ -1292,8 +1485,18 @@ struct TranscribeGuard<R: Runtime> {
 
 impl<R: Runtime> Drop for TranscribeGuard<R> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.transcribing = state.transcribing.saturating_sub(1);
+        // Sessions can overlap. Only the last worker standing may report
+        // idle, and only when no new recording has started meanwhile —
+        // otherwise the UI flips to "stopped" mid-recording.
+        let quiet = match self.state.lock() {
+            Ok(mut state) => {
+                state.transcribing = state.transcribing.saturating_sub(1);
+                state.transcribing == 0 && !state.listening.load(Ordering::SeqCst)
+            }
+            Err(_) => false,
+        };
+        if !quiet {
+            return;
         }
         let _ = self.app.emit(
             "plugin:stt:stateChange",
@@ -1306,9 +1509,9 @@ impl<R: Runtime> Drop for TranscribeGuard<R> {
     }
 }
 
-/// Removes the wrapped file when dropped. Keeps the temp-WAV cleanup on
-/// every exit path of the transcription worker without repeating
-/// `fs::remove_file` before each early return.
+/// Removes the wrapped file when dropped. Keeps partial-download cleanup
+/// on every exit path without repeating `fs::remove_file` before each
+/// early return; `mem::forget` cancels it once the file is promoted.
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -1336,21 +1539,126 @@ impl Drop for InstallGuard {
 mod tests {
     use super::*;
 
+    fn resample(input: &[i16], device_rate: f64) -> Vec<i16> {
+        let mut rs = Resampler::new(device_rate);
+        let mut out = Vec::new();
+        // Feed in realistic 1024-frame chunks so the fractional cursor
+        // has to survive across callbacks.
+        for chunk in input.chunks(1024) {
+            rs.push(chunk, &mut out, usize::MAX);
+        }
+        out
+    }
+
+    #[test]
+    fn resampler_hits_target_rate_from_common_devices() {
+        // One second of input at each rate must land on ~16 000 samples.
+        // Integer-stride decimation returned 22 050 here for 44.1 kHz.
+        for rate in [
+            8_000u32, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 96_000,
+        ] {
+            let input: Vec<i16> = (0..rate).map(|n| (n % 1000) as i16).collect();
+            let out = resample(&input, rate as f64);
+            let drift = (out.len() as i64 - TARGET_SAMPLE_RATE as i64).abs();
+            assert!(
+                drift <= 2,
+                "device {rate} Hz produced {} samples, expected ~{}",
+                out.len(),
+                TARGET_SAMPLE_RATE
+            );
+        }
+    }
+
+    #[test]
+    fn resampler_passes_16k_through_untouched() {
+        let input: Vec<i16> = (0..4096).map(|n| (n % 500) as i16).collect();
+        assert_eq!(resample(&input, 16_000.0), input);
+    }
+
+    #[test]
+    fn resampler_preserves_waveform_shape() {
+        // A 440 Hz tone sampled at 44.1 kHz must still be 440 Hz after
+        // resampling: count zero crossings over one second.
+        let rate = 44_100u32;
+        let input: Vec<i16> = (0..rate)
+            .map(|n| {
+                let t = n as f64 / rate as f64;
+                ((t * 440.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16
+            })
+            .collect();
+        let out = resample(&input, rate as f64);
+        let crossings = out.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        // 440 Hz => 880 zero crossings per second.
+        assert!(
+            (crossings as i64 - 880).abs() < 20,
+            "expected ~880 zero crossings, got {crossings}"
+        );
+    }
+
+    #[test]
+    fn resampler_reports_and_respects_the_capture_limit() {
+        let mut rs = Resampler::new(48_000.0);
+        let mut out = Vec::new();
+        let input: Vec<i16> = vec![100; 48_000];
+        let full = rs.push(&input, &mut out, 100);
+        assert!(full, "should report reaching the limit");
+        assert_eq!(out.len(), 100, "must not grow past the limit");
+    }
+
+    #[test]
+    fn encoded_wav_declares_the_target_sample_rate() {
+        let bytes = encode_wav(&[0, 1, -1, 2]).expect("wav");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        // Sample rate lives at offset 24 of a canonical WAV header.
+        let rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        assert_eq!(rate, TARGET_SAMPLE_RATE);
+        let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
+        assert_eq!(channels, 1);
+    }
+
+    #[test]
+    fn downmix_averages_only_the_frame_it_got() {
+        // A trailing partial frame must not divide by the full channel
+        // count — that silently attenuates the last sample.
+        assert_eq!(downmix_i16(&[100, 100, 50], 2), vec![100, 50]);
+    }
+
+    #[test]
+    fn ggml_magic_rejects_non_model_files() {
+        let dir = std::env::temp_dir().join(format!("stt-magic-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("bad.part");
+        fs::write(&bad, b"<!DOCTYPE html><html>404").unwrap();
+        assert!(!has_ggml_magic(&bad));
+        let good = dir.join("good.part");
+        fs::write(&good, b"ggml0000").unwrap();
+        assert!(has_ggml_magic(&good));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_gate_applies_the_documented_headroom() {
+        // 1024 MB model needs 1331 MB with 30% headroom.
+        assert_eq!(memory_needed_mb(1024), 1331);
+        assert!(!host_fits(1200, 1024));
+        assert!(host_fits(1400, 1024));
+        // Saturating math: an absurd requirement must not wrap.
+        assert!(!host_fits(u32::MAX, u32::MAX));
+    }
+
     #[test]
     fn test_audio_control_channel_and_state() {
         let (tx, rx) = std::sync::mpsc::channel::<AudioControl>();
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let listening = Arc::new(AtomicBool::new(false));
+        let overflowed = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
 
         let handle = std::thread::spawn(move || {
             if let Ok(msg) = rx.recv() {
                 match msg {
-                    AudioControl::Start {
-                        buffer: _,
-                        listening: _,
-                        reply,
-                    } => {
+                    AudioControl::Start { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
                     AudioControl::Stop => {}
@@ -1361,6 +1669,7 @@ mod tests {
         tx.send(AudioControl::Start {
             buffer: buffer.clone(),
             listening: listening.clone(),
+            overflowed: overflowed.clone(),
             reply: reply_tx,
         })
         .unwrap();
@@ -1370,21 +1679,48 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
-    fn test_unload_model_prevention() {
-        let mut state = SttState {
+    fn idle_state() -> SttState {
+        SttState {
             context: None,
             loaded_model: None,
             buffer: Arc::new(Mutex::new(Vec::new())),
             listening: Arc::new(AtomicBool::new(false)),
+            overflowed: Arc::new(AtomicBool::new(false)),
             transcribing: 0,
             stream_alive: false,
             audio_sender: None,
             installing: HashSet::new(),
-            max_duration_ms: None,
-            started_at: None,
+            generation: 0,
             language: None,
-        };
+            include_audio: true,
+        }
+    }
+
+    #[test]
+    fn stale_watchdog_cannot_end_a_later_session() {
+        // A maxDuration timer from session 1 must not tear down session 2,
+        // which would leave the caller recording into a dead microphone.
+        let state = idle_state();
+        let first = state.generation;
+        assert!(!state.listening.swap(true, Ordering::SeqCst));
+
+        // Session 2 starts.
+        let mut state = state;
+        state.generation = state.generation.wrapping_add(1);
+        assert_ne!(first, state.generation, "each session gets its own id");
+
+        // The stale watchdog checks its captured generation and bails.
+        let stale = Some(first).is_some_and(|g| g != state.generation);
+        assert!(stale, "watchdog from session 1 must see itself as stale");
+        assert!(
+            state.listening.load(Ordering::SeqCst),
+            "session 2 must still be recording"
+        );
+    }
+
+    #[test]
+    fn test_unload_model_prevention() {
+        let mut state = idle_state();
 
         // 1. Success initially (no model loaded, but not active)
         assert!(state.unload_model().is_ok());

@@ -17,7 +17,8 @@ let package = Package(
             targets: ["tauri-plugin-stt"]),
     ],
     dependencies: [
-        .package(name: "Tauri", path: "../.tauri/tauri-api")
+        .package(name: "Tauri", path: "../.tauri/tauri-api"),
+        .package(name: "SttCore", path: "Core"),
     ],
     targets: [
         // Targets are the basic building blocks of a package. A target can define a module or a test suite.
@@ -25,7 +26,8 @@ let package = Package(
         .target(
             name: "tauri-plugin-stt",
             dependencies: [
-                .byName(name: "Tauri")
+                .byName(name: "Tauri"),
+                .product(name: "SttCore", package: "SttCore"),
             ],
             path: "Sources",
             resources: [

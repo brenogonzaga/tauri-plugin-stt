@@ -15,6 +15,7 @@ import {
   startListening,
   stopListening,
   unloadModel,
+  isSttError,
   type DownloadProgressEvent,
   type RecognitionState,
   type SupportedLanguage,
@@ -23,6 +24,16 @@ import {
 import "./App.css";
 
 const NO_MODEL_HINT = /no whisper model/i;
+
+/** Commands reject with `{ code, message }`; anything else is a raw throw. */
+function errText(err: unknown): string {
+  return isSttError(err) ? err.message : String(err);
+}
+
+/** Machine-readable branch, with a message fallback for older plugin builds. */
+function errHasCode(err: unknown, code: string, hint: RegExp): boolean {
+  return isSttError(err) ? err.code === code : hint.test(String(err));
+}
 
 type PermState = { microphone: string; speechRecognition: string } | null;
 
@@ -86,12 +97,12 @@ export default function App() {
         setError(result.reason);
       }
     } catch (err) {
-      const msg = String(err);
+      const msg = errText(err);
       if (msg.includes("Plugin not found")) {
         setError("STT plugin is not enabled. Build with --features stt to enable it.");
         setAvailabilityReason("Plugin not compiled with STT support");
       } else {
-        setError(`Failed to check availability: ${err}`);
+        setError(`Failed to check availability: ${errText(err)}`);
       }
       setIsAvailable(false);
     }
@@ -105,8 +116,8 @@ export default function App() {
       setTotalDiskBytes(resp.totalDiskBytes);
       setSystemMemoryMb(resp.systemMemoryMb);
     } catch (err) {
-      if (!String(err).includes("Plugin not found")) {
-        setError(`Failed to load models: ${err}`);
+      if (!errText(err).includes("Plugin not found")) {
+        setError(`Failed to load models: ${errText(err)}`);
       }
     }
   }, [showAdvanced]);
@@ -116,8 +127,8 @@ export default function App() {
       const resp = await getSupportedLanguages();
       setAvailableLanguages(resp.languages);
     } catch (err) {
-      if (!String(err).includes("Plugin not found")) {
-        setError(`Failed to load languages: ${err}`);
+      if (!errText(err).includes("Plugin not found")) {
+        setError(`Failed to load languages: ${errText(err)}`);
       }
     }
   }, []);
@@ -127,8 +138,8 @@ export default function App() {
       const perm = await sttCheckPermission();
       setPermission({ microphone: perm.microphone, speechRecognition: perm.speechRecognition });
     } catch (err) {
-      if (!String(err).includes("Plugin not found")) {
-        setError(`Failed to check permission: ${err}`);
+      if (!errText(err).includes("Plugin not found")) {
+        setError(`Failed to check permission: ${errText(err)}`);
       }
     }
   }, []);
@@ -245,7 +256,7 @@ export default function App() {
         setTimeout(() => setInfo(null), 2000);
       }
     } catch (err) {
-      setError(`Failed to request permission: ${err}`);
+      setError(`Failed to request permission: ${errText(err)}`);
     }
   };
 
@@ -256,7 +267,7 @@ export default function App() {
     try {
       await installModel(id);
     } catch (err) {
-      setError(`Install failed: ${err}`);
+      setError(`Install failed: ${errText(err)}`);
       setDownloadProgress(null);
     } finally {
       setInstallingId(null);
@@ -272,7 +283,7 @@ export default function App() {
       await refreshModels();
       await checkAvailability();
     } catch (err) {
-      setError(`Remove failed: ${err}`);
+      setError(`Remove failed: ${errText(err)}`);
     }
   };
 
@@ -286,7 +297,7 @@ export default function App() {
       await refreshModels();
       await checkAvailability();
     } catch (err) {
-      setError(`Set active failed: ${err}`);
+      setError(`Set active failed: ${errText(err)}`);
     }
   };
 
@@ -298,15 +309,14 @@ export default function App() {
       setInfo("Listening… speak, then press Stop.");
       setTimeout(() => setInfo(null), 2500);
     } catch (err) {
-      const msg = String(err);
-      if (NO_MODEL_HINT.test(msg)) {
+      if (errHasCode(err, "MODEL_NOT_INSTALLED", NO_MODEL_HINT)) {
         setError(
           "No Whisper model installed yet. Install one from the Whisper Models panel above.",
         );
-      } else if (msg.includes("permission")) {
-        setError(`Permission required: ${err}`);
+      } else if (errText(err).toLowerCase().includes("permission")) {
+        setError(`Permission required: ${errText(err)}`);
       } else {
-        setError(`Failed to start listening: ${err}`);
+        setError(`Failed to start listening: ${errText(err)}`);
       }
     } finally {
       setBusy(false);
@@ -318,7 +328,7 @@ export default function App() {
     try {
       await stopListening();
     } catch (err) {
-      setError(`Failed to stop listening: ${err}`);
+      setError(`Failed to stop listening: ${errText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -332,7 +342,7 @@ export default function App() {
       setTimeout(() => setInfo(null), 1500);
       await refreshModels();
     } catch (err) {
-      setError(`Failed to unload model: ${err}`);
+      setError(`Failed to unload model: ${errText(err)}`);
     }
   };
 
