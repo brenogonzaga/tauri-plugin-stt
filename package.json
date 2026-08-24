@@ -1,6 +1,6 @@
 {
     "name": "tauri-plugin-stt-api",
-    "version": "0.2.2",
+    "version": "0.3.0",
     "author": "Affex Team",
     "description": "Speech-to-text recognition API for Tauri with multi-language support",
     "license": "MIT",

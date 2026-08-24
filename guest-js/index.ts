@@ -277,18 +277,26 @@ export async function onError(handler: (error: SttError) => void): Promise<Unlis
  * Mobile delivers plugin events through a channel (`addPluginListener`);
  * desktop emits them as app-level events. Subscribing to both keeps a
  * single call site working on every platform.
+ *
+ * Only one of the two exists per platform — `register_listener` is an
+ * Android/iOS command, so on desktop that subscription is expected to fail
+ * and must not take the whole call down with it.
  */
 async function listenOnBoth<T>(
   pluginEvent: string,
   appEvent: string,
   handler: (payload: T) => void,
 ): Promise<UnlistenFn> {
-  const pluginListener = await addPluginListener<T>("stt", pluginEvent, handler);
+  const pluginListener = await addPluginListener<T>(
+    "stt",
+    pluginEvent,
+    handler,
+  ).catch(() => null);
   const unlisten = await listen<T>(appEvent, (event) => {
     handler(event.payload);
   });
   return () => {
     unlisten();
-    void pluginListener.unregister();
+    void pluginListener?.unregister();
   };
 }
