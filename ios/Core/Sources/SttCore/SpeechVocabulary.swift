@@ -43,27 +43,36 @@ public enum SpeechVocabulary {
         }
     }
 
-    /// `true` when the pair is good enough to start a session.
-    public static func canRecognise(
-        microphone: PermissionStatus,
-        speech: PermissionStatus
-    ) -> Bool {
-        microphone == .granted && speech == .granted
-    }
-
     // MARK: - Error codes
 
     public enum ErrorCode: String, CaseIterable, Equatable {
+        case alreadyListening = "ALREADY_LISTENING"
+        case audioError = "AUDIO_ERROR"
+        case cancelled = "CANCELLED"
+        case languageNotSupported = "LANGUAGE_NOT_SUPPORTED"
+        case networkError = "NETWORK_ERROR"
+        case noSpeech = "NO_SPEECH"
         case notAvailable = "NOT_AVAILABLE"
         case permissionDenied = "PERMISSION_DENIED"
+        case recognitionFailed = "RECOGNITION_FAILED"
         case speechPermissionDenied = "SPEECH_PERMISSION_DENIED"
-        case audioError = "AUDIO_ERROR"
         case timeout = "TIMEOUT"
-        case noSpeech = "NO_SPEECH"
-        case languageNotSupported = "LANGUAGE_NOT_SUPPORTED"
-        case cancelled = "CANCELLED"
-        case alreadyListening = "ALREADY_LISTENING"
-        case unknown = "UNKNOWN"
+    }
+
+    /// What an error of the recognition task means to the caller.
+    ///
+    /// Only the `kLSRErrorDomain` codes are documented, next to
+    /// `SFSpeechRecognitionTask.error`.
+    public static func errorCode(for error: NSError) -> ErrorCode {
+        switch (error.domain, error.code) {
+        case ("kAFAssistantErrorDomain", 1110): return .noSpeech
+        case ("kAFAssistantErrorDomain", 1700): return .speechPermissionDenied
+        case ("kLSRErrorDomain", 102): return .languageNotSupported
+        case ("kLSRErrorDomain", 201), ("kLSRErrorDomain", 300): return .notAvailable
+        case ("kLSRErrorDomain", 301): return .cancelled
+        case (NSURLErrorDomain, _): return .networkError
+        default: return .recognitionFailed
+        }
     }
 
     // MARK: - Raw framework values

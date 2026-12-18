@@ -6,96 +6,49 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Exercises the real mapping the plugin uses. These are the values the
- * frontend branches on, so a silent drift here shows up as an untreatable
- * "UNKNOWN" in every consumer.
- */
 class SttMappingTest {
 
-    /** Every code the plugin can emit must exist in the shared TS union. */
-    private val validCodes = setOf(
-        "NONE", "NOT_AVAILABLE", "PERMISSION_DENIED", "SPEECH_PERMISSION_DENIED",
-        "NETWORK_ERROR", "AUDIO_ERROR", "TIMEOUT", "NO_SPEECH",
-        "LANGUAGE_NOT_SUPPORTED", "CANCELLED", "ALREADY_LISTENING",
-        "NOT_LISTENING", "BUSY", "MODEL_NOT_INSTALLED", "UNKNOWN_MODEL",
-        "INSUFFICIENT_MEMORY", "RECOGNITION_FAILED", "CONFIG_ERROR",
-        "IO_ERROR", "PLUGIN_INVOKE_ERROR", "UNKNOWN"
-    )
-
     @Test
-    fun everyRecognizerErrorMapsIntoTheSharedVocabulary() {
-        // 1..13 covers every SpeechRecognizer.ERROR_* through API 33.
-        for (raw in 1..13) {
-            val code = SttErrors.code(raw)
-            assertTrue("error $raw produced unknown code '$code'", validCodes.contains(code))
+    fun `recognizer errors map to the shared vocabulary`() {
+        val expected = mapOf(
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT to "NETWORK_ERROR",
+            SpeechRecognizer.ERROR_NETWORK to "NETWORK_ERROR",
+            SpeechRecognizer.ERROR_AUDIO to "AUDIO_ERROR",
+            SpeechRecognizer.ERROR_SERVER to "NETWORK_ERROR",
+            SpeechRecognizer.ERROR_CLIENT to "AUDIO_ERROR",
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT to "NO_SPEECH",
+            SpeechRecognizer.ERROR_NO_MATCH to "NO_SPEECH",
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY to "BUSY",
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS to "PERMISSION_DENIED",
+            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS to "BUSY",
+            SpeechRecognizer.ERROR_SERVER_DISCONNECTED to "RECOGNITION_FAILED",
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED to "LANGUAGE_NOT_SUPPORTED",
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE to "LANGUAGE_NOT_SUPPORTED",
+        )
+        for ((error, code) in expected) {
+            assertEquals("error $error", code, SttErrors.code(error))
+            assertTrue("error $error", SttErrors.message(error).isNotBlank())
         }
     }
 
     @Test
-    fun knownErrorsMapToTheirSpecificCode() {
-        assertEquals("AUDIO_ERROR", SttErrors.code(SpeechRecognizer.ERROR_AUDIO))
-        assertEquals("NO_SPEECH", SttErrors.code(SpeechRecognizer.ERROR_NO_MATCH))
-        assertEquals("BUSY", SttErrors.code(SpeechRecognizer.ERROR_RECOGNIZER_BUSY))
-        assertEquals("NETWORK_ERROR", SttErrors.code(SpeechRecognizer.ERROR_NETWORK))
-        assertEquals("NETWORK_ERROR", SttErrors.code(SpeechRecognizer.ERROR_SERVER))
-        assertEquals("TIMEOUT", SttErrors.code(SpeechRecognizer.ERROR_SPEECH_TIMEOUT))
-        assertEquals("TIMEOUT", SttErrors.code(SpeechRecognizer.ERROR_NETWORK_TIMEOUT))
-        assertEquals(
-            "PERMISSION_DENIED",
-            SttErrors.code(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
-        )
-    }
-
-    /** ERROR_CLIENT used to fall through to UNKNOWN, hiding a dead mic. */
-    @Test
-    fun clientErrorIsReportedAsAudioNotUnknown() {
-        assertEquals("AUDIO_ERROR", SttErrors.code(SpeechRecognizer.ERROR_CLIENT))
-    }
-
-    /** Codes 12/13 arrived in API 31; minSdk 21 still has to classify them. */
-    @Test
-    fun languageErrorsAreClassifiedOnOldMinSdk() {
-        assertEquals("LANGUAGE_NOT_SUPPORTED", SttErrors.code(12))
-        assertEquals("LANGUAGE_NOT_SUPPORTED", SttErrors.code(13))
-    }
-
-    @Test
-    fun unrecognisedCodesDegradeToUnknownWithTheNumberKept() {
-        assertEquals("UNKNOWN", SttErrors.code(9999))
+    fun `an error from the future keeps its number`() {
+        assertEquals("RECOGNITION_FAILED", SttErrors.code(9999))
         assertTrue(SttErrors.message(9999).contains("9999"))
     }
 
     @Test
-    fun everyErrorHasANonEmptyMessage() {
-        for (raw in 1..13) {
-            assertTrue("error $raw has a blank message", SttErrors.message(raw).isNotBlank())
-        }
-    }
-
-    /**
-     * Only these two justify an automatic restart in continuous mode.
-     * Restarting on ERROR_CLIENT loops against a broken audio device.
-     */
-    @Test
-    fun onlyTransientErrorsTriggerAContinuousRestart() {
-        assertTrue(SttErrors.isRecoverable(SpeechRecognizer.ERROR_NO_MATCH))
-        assertTrue(SttErrors.isRecoverable(SpeechRecognizer.ERROR_SPEECH_TIMEOUT))
-        assertFalse(SttErrors.isRecoverable(SpeechRecognizer.ERROR_CLIENT))
-        assertFalse(SttErrors.isRecoverable(SpeechRecognizer.ERROR_AUDIO))
-        assertFalse(SttErrors.isRecoverable(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+    fun `only silence is worth another round`() {
+        assertTrue(SttErrors.isSilence(SpeechRecognizer.ERROR_NO_MATCH))
+        assertTrue(SttErrors.isSilence(SpeechRecognizer.ERROR_SPEECH_TIMEOUT))
+        // Restarting on these would loop against a broken microphone.
+        assertFalse(SttErrors.isSilence(SpeechRecognizer.ERROR_CLIENT))
+        assertFalse(SttErrors.isSilence(SpeechRecognizer.ERROR_AUDIO))
     }
 
     @Test
-    fun localeNamesResolveForRealTags() {
-        assertTrue(SttLocales.displayName("pt-BR").isNotBlank())
-        assertTrue(SttLocales.displayName("en-US").isNotBlank())
-        // A real name, not the tag echoed back.
+    fun `locales have names, unknown tags name themselves`() {
         assertTrue(SttLocales.displayName("en-US").length > "en-US".length)
-    }
-
-    @Test
-    fun localeNamesFallBackToTheRawTag() {
         assertEquals("not a tag", SttLocales.displayName("not a tag"))
         assertEquals("", SttLocales.displayName(""))
     }

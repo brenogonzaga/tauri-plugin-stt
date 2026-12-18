@@ -58,12 +58,23 @@ final class SpeechVocabularyTests: XCTestCase {
             .denied)
     }
 
-    /// Both permissions are required; neither alone is enough.
-    func testRecognitionRequiresBothPermissions() {
-        XCTAssertTrue(SpeechVocabulary.canRecognise(microphone: .granted, speech: .granted))
-        XCTAssertFalse(SpeechVocabulary.canRecognise(microphone: .granted, speech: .unknown))
-        XCTAssertFalse(SpeechVocabulary.canRecognise(microphone: .denied, speech: .granted))
-        XCTAssertFalse(SpeechVocabulary.canRecognise(microphone: .unknown, speech: .unknown))
+    func testTaskErrorsMapToTheSharedVocabulary() {
+        let expected: [(String, Int, SpeechVocabulary.ErrorCode)] = [
+            ("kAFAssistantErrorDomain", 1110, .noSpeech),
+            ("kAFAssistantErrorDomain", 1700, .speechPermissionDenied),
+            ("kAFAssistantErrorDomain", 203, .recognitionFailed),
+            ("kLSRErrorDomain", 102, .languageNotSupported),
+            ("kLSRErrorDomain", 201, .notAvailable),
+            ("kLSRErrorDomain", 300, .notAvailable),
+            ("kLSRErrorDomain", 301, .cancelled),
+            (NSURLErrorDomain, NSURLErrorNotConnectedToInternet, .networkError),
+            ("SomeOtherDomain", 1110, .recognitionFailed),
+        ]
+        for (domain, code, meaning) in expected {
+            XCTAssertEqual(
+                SpeechVocabulary.errorCode(for: NSError(domain: domain, code: code)), meaning,
+                "\(domain) \(code)")
+        }
     }
 
     /// Mirrors the `SttErrorCode` union in guest-js/index.ts.

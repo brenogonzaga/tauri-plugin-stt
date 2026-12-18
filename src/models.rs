@@ -7,17 +7,16 @@ pub type LanguageCode = String;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenConfig {
-    /// Language code for recognition (e.g., "en-US", "pt-BR")
-    /// If not specified, uses device default language
-    #[serde(default)]
+    /// Language of the speech (e.g. "en-US", "pt-BR"). When omitted, desktop
+    /// detects it and mobile uses the device language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<LanguageCode>,
 
-    /// Whether to return interim (partial) results
+    /// Whether to return interim (partial) results (mobile only)
     #[serde(default, rename = "interimResults")]
     pub interim_results: bool,
 
-    /// Whether to continue listening after getting a result
-    /// If false, stops after first final result
+    /// Whether to keep listening after a final result (mobile only)
     #[serde(default)]
     pub continuous: bool,
 
@@ -25,12 +24,11 @@ pub struct ListenConfig {
     #[serde(default, rename = "maxDuration")]
     pub max_duration: u32,
 
-    /// Maximum number of alternative transcriptions
+    /// How many `alternatives` to return with a final result (mobile only)
     #[serde(default, rename = "maxAlternatives")]
-    pub max_alternatives: Option<u32>,
+    pub max_alternatives: u32,
 
-    /// Use on-device recognition only (iOS 13+, Android 6+; no network
-    /// required). When true, recognition works offline but may be less
+    /// Prefer on-device recognition, which works offline but may be less
     /// accurate. Ignored on desktop — Whisper is always on-device.
     #[serde(default, rename = "onDevice")]
     pub on_device: bool,
@@ -54,7 +52,7 @@ impl Default for ListenConfig {
             interim_results: false,
             continuous: false,
             max_duration: 0,
-            max_alternatives: None,
+            max_alternatives: 0,
             on_device: false,
             include_audio: true,
         }
@@ -86,8 +84,13 @@ pub struct RecognitionResult {
     pub is_final: bool,
 
     /// Confidence score (0.0 to 1.0), if available
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
+
+    /// Other ways the utterance may be understood, likeliest first. Filled
+    /// on mobile when `max_alternatives` asks for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
 
     /// Base64-encoded WAV audio of the utterance that produced this
     /// result (desktop only). `None` on mobile / when unavailable.
@@ -106,7 +109,7 @@ pub struct RecognitionStatus {
     pub is_available: bool,
 
     /// Current language being used
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<LanguageCode>,
 }
 
@@ -121,7 +124,7 @@ pub struct SupportedLanguage {
     pub name: String,
 
     /// Whether the model for this language is installed locally (desktop only)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<bool>,
 }
 
@@ -156,7 +159,7 @@ pub struct AvailabilityResponse {
     pub available: bool,
 
     /// Reason if not available
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -168,99 +171,53 @@ pub struct SupportedLanguagesResponse {
     pub languages: Vec<SupportedLanguage>,
 }
 
-/// Unified error codes for cross-platform consistency
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[derive(Default)]
-pub enum SttErrorCode {
-    /// No error
+/// Stage of a model download
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStatus {
     #[default]
-    None,
-    /// Speech recognition service not available
-    NotAvailable,
-    /// Microphone permission denied
-    PermissionDenied,
-    /// Speech recognition permission denied (iOS)
-    SpeechPermissionDenied,
-    /// Network error (server-based recognition)
-    NetworkError,
-    /// Audio recording error
-    AudioError,
-    /// Recognition timed out (maxDuration reached)
-    Timeout,
-    /// No speech detected
-    NoSpeech,
-    /// Language not supported
-    LanguageNotSupported,
-    /// Recognition was cancelled
-    Cancelled,
-    /// Already listening
-    AlreadyListening,
-    /// Not currently listening
-    NotListening,
-    /// Service busy
-    Busy,
-    /// No Whisper model has been downloaded yet
-    ModelNotInstalled,
-    /// Unknown error
-    Unknown,
+    Downloading,
+    Complete,
+    Error,
 }
 
-impl SttErrorCode {
-    /// Get a human-readable description of the error
-    pub fn description(&self) -> &'static str {
-        match self {
-            Self::None => "No error",
-            Self::NotAvailable => "Speech recognition is not available on this device",
-            Self::PermissionDenied => "Microphone permission was denied",
-            Self::SpeechPermissionDenied => "Speech recognition permission was denied",
-            Self::NetworkError => "Network error during recognition",
-            Self::AudioError => "Error accessing audio input",
-            Self::Timeout => "Recognition timed out",
-            Self::NoSpeech => "No speech was detected",
-            Self::LanguageNotSupported => "The requested language is not supported",
-            Self::Cancelled => "Recognition was cancelled",
-            Self::AlreadyListening => "Already listening for speech",
-            Self::NotListening => "Not currently listening",
-            Self::Busy => "Speech recognition service is busy",
-            Self::ModelNotInstalled => "No speech recognition model has been downloaded",
-            Self::Unknown => "An unknown error occurred",
-        }
-    }
-
-    /// Get the numeric code for this error
-    pub fn code(&self) -> i32 {
-        match self {
-            Self::None => 0,
-            Self::NotAvailable => -1,
-            Self::PermissionDenied => -2,
-            Self::SpeechPermissionDenied => -3,
-            Self::NetworkError => -4,
-            Self::AudioError => -5,
-            Self::Timeout => -6,
-            Self::NoSpeech => -7,
-            Self::LanguageNotSupported => -8,
-            Self::Cancelled => -9,
-            Self::AlreadyListening => -10,
-            Self::NotListening => -11,
-            Self::Busy => -12,
-            Self::ModelNotInstalled => -13,
-            Self::Unknown => -99,
-        }
-    }
-}
-
-/// Structured error event for frontend consumption
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Payload of the `download-progress` event (desktop only)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SttError {
-    /// Error code for programmatic handling
-    pub code: SttErrorCode,
-    /// Human-readable error message
-    pub message: String,
-    /// Platform-specific error details (optional)
-    #[serde(default)]
-    pub details: Option<String>,
+pub struct DownloadProgress {
+    pub status: DownloadStatus,
+
+    /// Catalogue id, e.g. `tiny.en`
+    pub model_id: String,
+
+    /// File name, e.g. `ggml-tiny.en.bin`
+    pub model: String,
+
+    /// 0–100; absent when the download failed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+
+    /// Bytes received so far
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded: Option<u64>,
+
+    /// Bytes expected, when the server says so
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+
+    /// Why the download failed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[cfg(desktop)]
+impl DownloadProgress {
+    pub(crate) fn at(progress: u8) -> Self {
+        Self {
+            progress: Some(progress),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,7 +251,7 @@ pub struct WhisperModelInfo {
     /// `Some("en")` for English-optimised variants (`*.en`), `None`
     /// for the multilingual default models. The frontend prefers an
     /// `.en` variant when the course's declared language is English.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// `false` when the local machine doesn't have enough RAM/VRAM to
     /// load this model. Drives the install button's disabled state and
@@ -312,7 +269,7 @@ pub struct WhisperModelsResponse {
     /// Catalogue ordered from smallest to largest.
     pub models: Vec<WhisperModelInfo>,
     /// Currently active model id (`None` if none installed yet).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     /// Total bytes occupied by every installed model. Drives the
     /// "Disk usage" line in the settings page.
@@ -373,6 +330,7 @@ mod tests {
             transcript: "Hello world".to_string(),
             is_final: true,
             confidence: Some(0.95),
+            alternatives: Vec::new(),
             audio_data: None,
         };
         let json = serde_json::to_string(&result).unwrap();

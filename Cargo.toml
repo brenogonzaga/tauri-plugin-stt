@@ -4,7 +4,7 @@ version = "0.3.0"
 authors = ["Affex Team"]
 description = "Speech-to-text recognition plugin for Tauri with multi-language support"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.82"
 license = "MIT"
 repository = "https://github.com/brenogonzaga/tauri-plugin-stt"
 homepage = "https://github.com/brenogonzaga/tauri-plugin-stt"
@@ -22,17 +22,25 @@ vulkan = ["whisper-rs/vulkan"]
 
 [dependencies]
 tauri = { version = "2.10.3" }
-serde = "1.0"
+serde = { version = "1.0", features = ["derive"] }
 thiserror = "2"
+log = "0.4"
 serde_json = "1.0"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 cpal = "0.17"
 hound = "3"
 base64 = "0.22"
-whisper-rs = { version = "0.16", default-features = false }
+whisper-rs = { version = "0.16", default-features = false, features = ["log_backend"] }
 reqwest = { version = "0.12", features = ["blocking"] }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+
+# macOS gates the microphone behind TCC; querying and requesting that status
+# is Objective-C only. Two small crates instead of the full AVFoundation
+# bindings, since this is three selectors.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
 
 [build-dependencies]
 tauri-plugin = { version = "2.5.4", features = ["build"] }

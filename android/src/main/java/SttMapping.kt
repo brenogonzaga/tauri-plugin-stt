@@ -1,58 +1,59 @@
 package com.stt
 
-import android.os.Build
 import android.speech.SpeechRecognizer
 import java.util.Locale
 
-/**
- * Translation of Android recognizer errors into the plugin's shared
- * `SttErrorCode` vocabulary.
- *
- * Kept out of [SttPlugin] so it can be exercised by plain JVM unit tests —
- * the plugin class needs an `Activity` and cannot be constructed there.
- */
+/** Android's recognizer errors in the plugin's shared vocabulary. */
 object SttErrors {
 
-    fun code(errorCode: Int): String = when (errorCode) {
-        SpeechRecognizer.ERROR_AUDIO -> "AUDIO_ERROR"
-        // Usually a dead audio input rather than a generic fault, so it is
-        // more actionable as AUDIO_ERROR than as UNKNOWN.
-        SpeechRecognizer.ERROR_CLIENT -> "AUDIO_ERROR"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "PERMISSION_DENIED"
-        SpeechRecognizer.ERROR_NETWORK -> "NETWORK_ERROR"
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "TIMEOUT"
-        SpeechRecognizer.ERROR_NO_MATCH -> "NO_SPEECH"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "BUSY"
-        SpeechRecognizer.ERROR_SERVER -> "NETWORK_ERROR"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "TIMEOUT"
-        LANGUAGE_NOT_SUPPORTED, LANGUAGE_UNAVAILABLE -> "LANGUAGE_NOT_SUPPORTED"
-        else -> "UNKNOWN"
-    }
-
-    fun message(errorCode: Int): String = when (errorCode) {
-        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
-        SpeechRecognizer.ERROR_CLIENT -> "Client side error (audio input unavailable)"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Insufficient permissions"
-        SpeechRecognizer.ERROR_NETWORK -> "Network error"
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
-        SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognition service busy"
-        SpeechRecognizer.ERROR_SERVER -> "Server error"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech input"
-        LANGUAGE_NOT_SUPPORTED -> "Language not supported"
-        LANGUAGE_UNAVAILABLE -> "Language pack not downloaded"
-        else -> "Unknown error ($errorCode)"
-    }
-
-    /** `true` when retrying the same session has a chance of succeeding. */
-    fun isRecoverable(errorCode: Int): Boolean =
-        errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
-            errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-
-    // Literals rather than the constants: both were added in API 31 while
-    // `minSdk` is 21, and a `when` branch cannot be version-guarded.
+    // Literals rather than the constants, which are newer than `minSdk`.
+    private const val TOO_MANY_REQUESTS = 10
+    private const val SERVER_DISCONNECTED = 11
     private const val LANGUAGE_NOT_SUPPORTED = 12
     private const val LANGUAGE_UNAVAILABLE = 13
+
+    fun code(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO,
+        // Usually a dead audio input.
+        SpeechRecognizer.ERROR_CLIENT -> "AUDIO_ERROR"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "PERMISSION_DENIED"
+        SpeechRecognizer.ERROR_NETWORK,
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+        SpeechRecognizer.ERROR_SERVER -> "NETWORK_ERROR"
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "NO_SPEECH"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+        TOO_MANY_REQUESTS -> "BUSY"
+        LANGUAGE_NOT_SUPPORTED,
+        LANGUAGE_UNAVAILABLE -> "LANGUAGE_NOT_SUPPORTED"
+        else -> "RECOGNITION_FAILED"
+    }
+
+    fun message(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
+        SpeechRecognizer.ERROR_CLIENT -> "Audio input unavailable"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
+        SpeechRecognizer.ERROR_NETWORK -> "Network error"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
+        SpeechRecognizer.ERROR_SERVER -> "The recognition server failed"
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "The recognition service is busy"
+        TOO_MANY_REQUESTS -> "Too many requests to the recognition service"
+        LANGUAGE_NOT_SUPPORTED -> "Language not supported"
+        LANGUAGE_UNAVAILABLE -> "Language not downloaded yet"
+        else -> "Recognition failed ($error)"
+    }
+
+    /** The recognizer worked, there was just nothing to recognize. */
+    fun isSilence(error: Int): Boolean = code(error) == "NO_SPEECH"
+
+    /** The recognizer is winding down and will be back in a moment. */
+    fun isTransient(error: Int): Boolean =
+        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SERVER_DISCONNECTED
+
+    /** How some recognizers answer being stopped before anything was said. */
+    fun isInterruption(error: Int): Boolean = error == SpeechRecognizer.ERROR_CLIENT
 }
 
 object SttLocales {
@@ -63,8 +64,4 @@ object SttLocales {
         val name = locale.getDisplayName(Locale.getDefault())
         return if (name.isBlank() || locale.toLanguageTag() == "und") code else name
     }
-
-    /** `EXTRA_PREFER_OFFLINE` only exists from API 23 onwards. */
-    fun supportsOfflinePreference(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
 }

@@ -1,94 +1,72 @@
 package com.stt
 
-import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
-/**
- * Checks the pieces that need a real Android runtime: the manifest merge
- * and the recognizer intent the plugin hands to the OS.
- */
+/** Checks the parts that only exist on a real Android runtime. */
 @RunWith(AndroidJUnit4::class)
 class SttPluginInstrumentedTest {
 
-    /**
-     * Android 11+ hides other packages unless queried. Without the
-     * `<queries>` entry `isRecognitionAvailable()` returns false on every
-     * modern device, which reads as "this phone can't do speech".
-     */
-    @Test
-    fun manifestDeclaresRecordAudioAndTheRecognitionServiceQuery() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val pm = context.packageManager
-        val info = pm.getPackageInfo(
-            context.packageName,
-            android.content.pm.PackageManager.GET_PERMISSIONS
-        )
-        val permissions = info.requestedPermissions?.toList() ?: emptyList()
-        assertTrue(
-            "RECORD_AUDIO must be merged into the host manifest",
-            permissions.contains(android.Manifest.permission.RECORD_AUDIO)
-        )
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
 
-        val resolved = pm.queryIntentServices(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0)
-        assertTrue(
-            "queryIntentServices must not throw; visibility comes from <queries>",
-            resolved != null
+    @Test
+    fun plugin_manifest_contributes_the_record_audio_permission() {
+        val info = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
         )
+        assertTrue(info.requestedPermissions!!.contains(Manifest.permission.RECORD_AUDIO))
     }
 
-    /** The recognizer contract the plugin depends on, asserted end to end. */
     @Test
-    fun recognizerIntentCarriesTheConfiguredOptions() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val config = ListenConfig().apply {
+    fun the_recognizer_intent_carries_the_configuration() {
+        val intent = AndroidSpeechEngine.recognizerIntent(context, ListenConfig().apply {
             language = "pt-BR"
-            interimResults = true
             maxAlternatives = 3
             onDevice = true
-        }
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-            )
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, config.language)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, config.interimResults)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, config.maxAlternatives ?: 5)
-            if (SttLocales.supportsOfflinePreference()) {
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, config.onDevice)
-            }
-        }
-
+        })
         assertEquals("pt-BR", intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE))
-        assertEquals(3, intent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, -1))
-        assertTrue(intent.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false))
-        assertEquals(
-            context.packageName,
-            intent.getStringExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE)
-        )
-        if (SttLocales.supportsOfflinePreference()) {
-            assertTrue(intent.getBooleanExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false))
-        }
+        assertEquals(4, intent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 0))
+        assertTrue(intent.getBooleanExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false))
     }
 
-    /** Defaults must match `ListenConfig` in models.rs and index.ts. */
     @Test
-    fun listenConfigDefaultsMatchTheSharedContract() {
-        val config = ListenConfig()
-        assertEquals(null, config.language)
-        assertFalse(config.interimResults)
-        assertFalse(config.continuous)
-        assertEquals(0, config.maxDuration)
-        assertEquals(null, config.maxAlternatives)
-        assertFalse(config.onDevice)
+    fun by_default_one_transcript_in_the_device_language_is_asked_for() {
+        val intent = AndroidSpeechEngine.recognizerIntent(context, ListenConfig())
+        assertEquals(
+            Locale.getDefault().toLanguageTag(),
+            intent.getStringExtra(RecognizerIntent.EXTRA_LANGUAGE)
+        )
+        assertEquals(1, intent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 0))
+        assertFalse(intent.getBooleanExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true))
+    }
+
+    @Test
+    fun the_languages_are_always_answered() {
+        val answered = CountDownLatch(1)
+        var languages: List<String>? = null
+        instrumentation.runOnMainSync {
+            RecognizerLanguages(context).query {
+                languages = it
+                answered.countDown()
+            }
+        }
+        assertTrue(answered.await(5, TimeUnit.SECONDS))
+        assertNotNull(languages)
+        assertTrue(languages!!.isNotEmpty())
+        assertEquals(languages!!.distinct(), languages)
     }
 }

@@ -2,8 +2,9 @@ import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface ListenConfig {
-  /** Language code for recognition (e.g., "en-US", "pt-BR").
-   *  Desktop only uses the language part ("pt"); mobile uses the full tag. */
+  /** Language of the speech (e.g. "en-US", "pt-BR"). Desktop only uses the
+   *  language part ("pt") and detects the language when this is omitted;
+   *  mobile uses the full tag and defaults to the device language. */
   language?: string;
   /** Whether to return interim (partial) results.
    *  **Mobile only** — Whisper is not a streaming recognizer, so desktop
@@ -12,15 +13,15 @@ export interface ListenConfig {
   /** Whether to keep listening after a final result.
    *  **Mobile only**, for the same reason as `interimResults`. */
   continuous?: boolean;
-  /** Maximum duration to listen in milliseconds (0 = no limit). */
+  /** Maximum duration to listen in milliseconds (0 = no limit). When it is
+   *  reached a `TIMEOUT` error is emitted, followed by the transcript. */
   maxDuration?: number;
-  /** Maximum number of alternative transcriptions to ask the engine for.
-   *  **Mobile only**; desktop always returns the single best transcript. */
+  /** How many `alternatives` to return with a final result. Default 0.
+   *  **Mobile only** — Whisper returns the single best transcript. */
   maxAlternatives?: number;
-  /** Use on-device recognition only (iOS 13+, Android 6+; no network required).
-   *  When true, recognition works offline but may be less accurate, and falls
-   *  back to server recognition when unavailable for the language.
-   *  Ignored on desktop — Whisper is always on-device. */
+  /** Prefer on-device recognition, which needs no network but may be less
+   *  accurate. Falls back to server recognition when the language has no
+   *  on-device model. Ignored on desktop — Whisper is always on-device. */
   onDevice?: boolean;
   /** Whether `RecognitionResult.audioData` should carry the captured
    *  utterance as base64 WAV. **Desktop only**; defaults to `true`.
@@ -34,51 +35,46 @@ export type RecognitionState = "idle" | "listening" | "processing";
 export interface RecognitionResult {
   transcript: string;
   isFinal: boolean;
+  /** 0 to 1, when the engine reports it (mobile only). */
   confidence?: number;
+  /** Other ways the utterance may be understood, likeliest first. Present
+   *  when `ListenConfig.maxAlternatives` asks for them (mobile only). */
+  alternatives?: string[];
   /** Base64-encoded WAV of the utterance (desktop only, opt-out via
    *  `ListenConfig.includeAudio`). */
   audioData?: string;
 }
 
 /**
- * Machine-readable error tag.
- *
- * Emitted both on `onError` events and on the `code` field of a rejected
- * command (see {@link isSttError}). Not every code can occur in both
- * places — model errors only come from commands, recognition errors only
- * from events.
+ * Machine-readable error tag, shared by rejected commands (see
+ * {@link isSttError}) and {@link onError} events.
  */
 export type SttErrorCode =
-  // Recognition / session (events)
-  | "NONE"
-  | "NOT_AVAILABLE"
-  | "PERMISSION_DENIED"
-  | "SPEECH_PERMISSION_DENIED"
-  | "NETWORK_ERROR"
-  | "AUDIO_ERROR"
-  | "TIMEOUT"
-  | "NO_SPEECH"
-  | "LANGUAGE_NOT_SUPPORTED"
-  | "CANCELLED"
   | "ALREADY_LISTENING"
-  | "NOT_LISTENING"
+  | "AUDIO_ERROR"
   | "BUSY"
-  // Model management (command rejections)
-  | "MODEL_NOT_INSTALLED"
-  | "UNKNOWN_MODEL"
-  | "INSUFFICIENT_MEMORY"
-  | "RECOGNITION_FAILED"
+  | "CANCELLED"
   | "CONFIG_ERROR"
+  | "INSUFFICIENT_MEMORY"
   | "IO_ERROR"
-  | "PLUGIN_INVOKE_ERROR"
-  | "UNKNOWN";
+  | "LANGUAGE_NOT_SUPPORTED"
+  | "MODEL_NOT_INSTALLED"
+  | "NETWORK_ERROR"
+  | "NOT_AVAILABLE"
+  | "NO_SPEECH"
+  | "PERMISSION_DENIED"
+  | "PLUGIN_ERROR"
+  | "RECOGNITION_FAILED"
+  | "SPEECH_PERMISSION_DENIED"
+  | "TIMEOUT"
+  | "UNKNOWN_MODEL";
 
 export interface SttError {
   /** Error code for programmatic handling */
   code: SttErrorCode;
   /** Human-readable error message */
   message: string;
-  /** Platform-specific error details */
+  /** What the operating system reported (mobile only) */
   details?: string;
 }
 
@@ -108,13 +104,14 @@ export interface StateChangeEvent {
   state: RecognitionState;
   /** Whether the engine is ready to recognise (desktop only). */
   isAvailable?: boolean;
-  /** Language of the session that produced this state (desktop only). */
-  language?: string | null;
+  /** The `language` the session was started with (desktop only). */
+  language?: string;
 }
 
 export interface SupportedLanguage {
   code: string;
   name: string;
+  /** Whether the active model understands it (desktop only). */
   installed?: boolean;
 }
 
@@ -152,8 +149,8 @@ export interface WhisperModelInfo {
   recommended: boolean;
   /** Short qualitative tier label (`fastest`, `balanced`, `most accurate`, ...). */
   tier: string;
-  /** `"en"` for English-optimised variants (`*.en`); `null` for multilingual models. */
-  language?: string | null;
+  /** `"en"` for English-only models (`*.en`); absent for multilingual ones. */
+  language?: string;
   /** `false` when the local machine doesn't have enough RAM/VRAM to load this model. */
   fitsInMemory: boolean;
   /** Power-user model (currently the `large` family); hidden unless `includeAdvanced` is true. */
@@ -163,23 +160,21 @@ export interface WhisperModelInfo {
 export interface WhisperModelsResponse {
   /** Catalogue ordered from smallest to largest. Always empty on mobile. */
   models: WhisperModelInfo[];
-  /** Currently active model id (`null` if none installed yet). */
-  active?: string | null;
+  /** Id of the active model, if any is installed. */
+  active?: string;
   /** Total bytes occupied by every installed model. */
   totalDiskBytes: number;
   /** Total physical RAM (in MB) the host machine reports. */
   systemMemoryMb: number;
 }
 
-/** Payload of `stt://download-progress` events. */
 export interface DownloadProgressEvent {
-  /** `downloading` | `complete` | `error` */
   status: "downloading" | "complete" | "error";
   /** Stable model identifier (e.g. `tiny.en`). */
-  modelId?: string;
+  modelId: string;
   /** Underlying file name (e.g. `ggml-tiny.en.bin`). */
   model: string;
-  /** 0–100 percent. Only meaningful while `status === "downloading"` or `complete`. */
+  /** 0–100; absent when the download failed. */
   progress?: number;
   /** Bytes downloaded so far (downloading only). */
   downloaded?: number;
@@ -190,10 +185,11 @@ export interface DownloadProgressEvent {
 }
 
 /**
- * Starts a recording session.
+ * Starts a session. Every session ends with one final {@link onResult} or
+ * one {@link onError}, followed by the `idle` state.
  *
- * Rejects with an {@link SttError} whose `code` is `MODEL_NOT_INSTALLED`
- * when no Whisper model is available on desktop.
+ * Rejects with `MODEL_NOT_INSTALLED` when desktop has no Whisper model yet,
+ * and with `PERMISSION_DENIED` without microphone access.
  */
 export async function startListening(config?: ListenConfig): Promise<void> {
   await invoke("plugin:stt|start_listening", { config: config || {} });
@@ -229,12 +225,20 @@ export async function listModels(includeAdvanced = false): Promise<WhisperModels
   return await invoke("plugin:stt|list_models", { includeAdvanced });
 }
 
-/** Downloads a model. **Desktop only** — rejects with `NOT_AVAILABLE` on mobile. */
+/**
+ * Downloads a model, reporting to {@link onDownloadProgress}. The first one
+ * installed becomes active.
+ * **Desktop only** — rejects with `NOT_AVAILABLE` on mobile.
+ */
 export async function installModel(id: string): Promise<void> {
   await invoke("plugin:stt|install_model", { id });
 }
 
-/** Deletes a model. **Desktop only** — rejects with `NOT_AVAILABLE` on mobile. */
+/**
+ * Deletes a model, or cancels its download: the pending `installModel()`
+ * then rejects with `CANCELLED`.
+ * **Desktop only** — rejects with `NOT_AVAILABLE` on mobile.
+ */
 export async function removeModel(id: string): Promise<void> {
   await invoke("plugin:stt|remove_model", { id });
 }
@@ -244,59 +248,54 @@ export async function setActiveModel(id: string): Promise<void> {
   await invoke("plugin:stt|set_active_model", { id });
 }
 
-/** Releases the Whisper context from RAM. No-op on mobile. */
+/**
+ * Frees the memory taken by the Whisper model; the next session loads it
+ * again. Rejects with `BUSY` during a session. No-op on mobile.
+ */
 export async function unloadModel(): Promise<void> {
   await invoke("plugin:stt|unload_model");
 }
 
+/** **Desktop only** — mobile has nothing to download. */
 export async function onDownloadProgress(
   handler: (event: DownloadProgressEvent) => void,
 ): Promise<UnlistenFn> {
-  return await listen<DownloadProgressEvent>("stt://download-progress", (event) => {
-    handler(event.payload);
-  });
+  return listenOnBoth("download-progress", handler);
 }
 
 export async function onResult(
   handler: (result: RecognitionResult) => void,
 ): Promise<UnlistenFn> {
-  return listenOnBoth<RecognitionResult>("result", "plugin:stt:result", handler);
+  return listenOnBoth("result", handler);
 }
 
 export async function onStateChange(
   handler: (event: StateChangeEvent) => void,
 ): Promise<UnlistenFn> {
-  return listenOnBoth<StateChangeEvent>("stateChange", "plugin:stt:stateChange", handler);
+  return listenOnBoth("stateChange", handler);
 }
 
-export async function onError(handler: (error: SttError) => void): Promise<UnlistenFn> {
-  return listenOnBoth<SttError>("error", "plugin:stt:error", handler);
+export async function onError(
+  handler: (error: SttError) => void,
+): Promise<UnlistenFn> {
+  return listenOnBoth("error", handler);
 }
 
 /**
  * Mobile delivers plugin events through a channel (`addPluginListener`);
  * desktop emits them as app-level events. Subscribing to both keeps a
  * single call site working on every platform.
- *
- * Only one of the two exists per platform — `register_listener` is an
- * Android/iOS command, so on desktop that subscription is expected to fail
- * and must not take the whole call down with it.
  */
 async function listenOnBoth<T>(
-  pluginEvent: string,
-  appEvent: string,
+  event: string,
   handler: (payload: T) => void,
 ): Promise<UnlistenFn> {
-  const pluginListener = await addPluginListener<T>(
-    "stt",
-    pluginEvent,
-    handler,
-  ).catch(() => null);
-  const unlisten = await listen<T>(appEvent, (event) => {
-    handler(event.payload);
-  });
+  const pluginListener = await addPluginListener<T>("stt", event, handler);
+  const unlisten = await listen<T>(`plugin:stt:${event}`, (received) =>
+    handler(received.payload),
+  );
   return () => {
     unlisten();
-    void pluginListener?.unregister();
+    void pluginListener.unregister();
   };
 }
