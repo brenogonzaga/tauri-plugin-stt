@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # Shared, because the plugin and its example have the same dependencies.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libasound2-dev libssl-dev
+
+      - name: Check the guest bindings
+        run: |
+          npm install
+          npx tsc --noEmit
+          npm run build
+
+      - name: Lint
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Transcribe speech
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL -o "$STT_TEST_MODEL" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          cargo test -- --ignored
+        env:
+          STT_TEST_MODEL: ${{ github.workspace }}/target/ggml-tiny.bin
+
+      - name: Build the example
+        working-directory: examples/stt-example
+        run: |
+          npm install
+          npm run build
+          cd src-tauri
+          cargo build
+
+  ios:
+    name: iOS
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the Swift core
+        working-directory: ios/Core
+        run: swift test
+
+      - name: Lint
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          cargo clippy --target aarch64-apple-ios-sim -- -D warnings
+
+      # In release, because that is where Swift drops the symbols Rust links to
+      # when they are not public.
+      - name: Build the example
+        run: |
+          npm install
+          npm run build
+          cd examples/stt-example
+          npm install
+          npm run build
+          cd src-tauri
+          rustup target add aarch64-apple-ios-sim
+          cargo build --release --target aarch64-apple-ios-sim
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Select the JDK and the NDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Lint
+        run: |
+          rustup target add aarch64-linux-android
+          cargo clippy --target aarch64-linux-android -- -D warnings
+
+      - name: Build the example
+        run: |
+          npm install
+          npm run build
+          cd examples/stt-example
+          npm install
+          npx tauri android init --ci
+          npx tauri android build --ci --debug --apk --target aarch64
+
+      # The instrumented tests need a device, so they are only compiled.
+      - name: Test
+        working-directory: examples/stt-example/src-tauri/gen/android
+        run: |
+          ./gradlew --console=plain \
+            :tauri-plugin-stt:testDebugUnitTest \
+            :tauri-plugin-stt:assembleDebugAndroidTest
