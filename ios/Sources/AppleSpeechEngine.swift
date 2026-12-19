@@ -71,9 +71,9 @@ final class AppleSpeechEngine: SpeechEngine {
     private func report(_ result: SFSpeechRecognitionResult) {
         let best = result.bestTranscription
         guard result.isFinal else {
-            session?.engineDidHear(
-                partial: best.formattedString,
-                isSettled: result.speechRecognitionMetadata != nil)
+            var isSettled = false
+            if #available(iOS 14, *) { isSettled = result.speechRecognitionMetadata != nil }
+            session?.engineDidHear(partial: best.formattedString, isSettled: isSettled)
             return
         }
         let transcripts = result.transcriptions.prefix(1 + max(0, config.maxAlternatives ?? 0))
