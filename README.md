@@ -1,5 +1,6 @@
 # Tauri Plugin STT (Speech-to-Text)
 
+[![CI](https://img.shields.io/github/actions/workflow/status/brenogonzaga/tauri-plugin-stt/ci.yml?branch=main&style=flat-square&logo=github&label=CI)](https://github.com/brenogonzaga/tauri-plugin-stt/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/tauri-plugin-stt?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-stt)
 [![npm](https://img.shields.io/npm/v/tauri-plugin-stt-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-stt-api)
 [![Documentation](https://img.shields.io/docsrs/tauri-plugin-stt?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-stt)
@@ -330,7 +331,7 @@ The `.en` models only understand English, and do it better than their multilingu
 - **Transcription is slow on desktop**: use a smaller model, or build with `metal`, `cuda` or `vulkan`. The first session also loads the model.
 - **A page that reloads during a session** receives its remaining events, but not its state. Call `stopListening()` when the page loads if that matters to you.
 - **iOS build fails with Xcode 27** (`could not build module 'UIKit'`, or undefined `_init_plugin_*` symbols): update the Tauri crates (`cargo update`) to 2.12.3 or newer, and set `bundle.iOS.minimumSystemVersion` to `15.0` or higher.
-- **Linux build**: requires the ALSA development packages (`sudo apt install libasound2-dev pkg-config cmake`).
+- **Linux build**: requires the ALSA and OpenSSL development packages (`sudo apt install libasound2-dev libssl-dev pkg-config cmake`).
 
 ---
 
